@@ -928,6 +928,8 @@ _META_TENANT_SCOPE: contextvars.ContextVar[str] = contextvars.ContextVar('meta_t
 _META_REFRESH_CALLS = 7
 _META_REFRESH_REMAINING: contextvars.ContextVar[int | None] = contextvars.ContextVar(
     'meta_refresh_remaining', default=None)
+_META_SCHEDULE_LOCK = threading.Lock()
+_META_SCHEDULE_ADVISORY_KEY = 731912608114733081
 
 
 def meta_set_scope(tenant_id: str) -> None:
@@ -4044,6 +4046,61 @@ def meta_safe_refresh_guard(tenant_id: str, minimum_age_seconds: int = 15 * 60) 
             'latest_usage_max_percent':usage_percent,'cooldown_until':'','consecutive_failures':0}
 
 
+@app.post('/api/internal/meta/scheduled-refresh')
+def scheduled_meta_refresh(request: Request):
+    secret = os.getenv('META_REFRESH_SCHEDULE_SECRET', '')
+    supplied = request.headers.get('authorization', '').encode()
+    if not secret or not hmac.compare_digest(supplied, f'Bearer {secret}'.encode()):
+        raise HTTPException(401, 'Unauthorized')
+    tenant_id = os.getenv('META_REFRESH_SCHEDULE_TENANT', '').strip()
+    expected_account = os.getenv('META_REFRESH_SCHEDULE_ACCOUNT', '').strip()
+    if not tenant_id or not expected_account:
+        raise HTTPException(503, 'Scheduled Meta refresh is disabled')
+    if not _META_SCHEDULE_LOCK.acquire(blocking=False):
+        return Response(status_code=204)
+    try:
+        with connect() as db:
+            if db.postgres:
+                db.execute('BEGIN')
+                if not qrow(db, 'SELECT pg_try_advisory_xact_lock(?) AS acquired',
+                            (_META_SCHEDULE_ADVISORY_KEY,))['acquired']:
+                    return Response(status_code=204)
+            return scheduled_meta_refresh_locked(db, tenant_id, expected_account)
+    finally:
+        _META_SCHEDULE_LOCK.release()
+
+
+def scheduled_meta_refresh_locked(db, tenant_id: str, expected_account: str):
+    if meta_ready_connection(tenant_id)['customer_id'] != expected_account:
+        raise HTTPException(409, 'Scheduled Meta account does not match the selected account')
+    _, connection_ref = meta_request_identity(tenant_id)
+    snapshot = qrow(db, "SELECT updated_at,payload FROM provider_snapshots WHERE tenant_id=? AND provider='meta'",
+                    (tenant_id,))
+    if not snapshot or json.loads(snapshot['payload']).get('ad_account_id') != expected_account:
+        raise HTTPException(409, 'Scheduled Meta refresh needs a completed snapshot for this account')
+    now = datetime.now(timezone.utc)
+    previous = datetime.fromisoformat(snapshot['updated_at'])
+    if (now - previous).total_seconds() < 3 * 60 * 60:
+        return Response(status_code=204)
+    rows = qrows(db, '''SELECT created_at,outcome,status_code,attempt FROM meta_api_requests
+                       WHERE tenant_id=? AND connection_ref=? ORDER BY created_at DESC LIMIT 7''',
+                 (tenant_id, connection_ref))
+    if len(rows) != 7 or any(
+        row['outcome'] != 'success' or row['status_code'] != 200 or row['attempt'] != 1 or
+        not 0 <= (previous - datetime.fromisoformat(row['created_at'])).total_seconds() <= 120
+        for row in rows
+    ):
+        raise HTTPException(409, 'Previous Meta batch could not be verified as complete')
+    meta_safe_refresh_guard(tenant_id, minimum_age_seconds=3 * 60 * 60)
+    budget = _META_REFRESH_REMAINING.set(_META_REFRESH_CALLS)
+    try:
+        result = meta_metrics_sync(tenant_id, range='last_30_days', force=True,
+                                   user={'user_id': 'scheduler:meta', 'expected_meta_account': expected_account})
+    finally:
+        _META_REFRESH_REMAINING.reset(budget)
+    return {'ok': True, 'synced_at': result['synced_at'], 'request_count': _META_REFRESH_CALLS}
+
+
 @app.post('/api/workspaces/{tenant_id}/integrations/meta/comments/policy')
 def meta_comment_policy(tenant_id: str, body: MetaCommentPolicyBody, user=Depends(tenant_writer)):
     meta_require_owner(user, 'Only workspace owners can change Meta comment policy')
@@ -4126,6 +4183,9 @@ def meta_managed_campaigns(tenant_id: str) -> dict[str, dict]:
 def meta_metrics_sync(tenant_id: str, range: str = 'last_30_days', force: bool = False,
                       user=Depends(tenant_writer)):
     connection = meta_ready_connection(tenant_id)
+    expected_account = user.get('expected_meta_account')
+    if expected_account and connection['customer_id'] != expected_account:
+        raise HTTPException(409, 'Scheduled Meta account does not match the selected account')
     try:
         zone = ZoneInfo(connection.get('time_zone') or 'Asia/Dubai')
     except ZoneInfoNotFoundError:

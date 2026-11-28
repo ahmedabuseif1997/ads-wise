@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import time
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
 
 os.environ.setdefault('ADMIN_EMAIL', 'owner@example.com')
@@ -572,6 +573,40 @@ def test_guarded_refresh_stops_and_keeps_existing_snapshot(client, fake, monkeyp
     if case == 'throttle':
         assert any(json.loads(row['usage']).get('insights_account_percent') == 90 and row['cooling_decision']
                    for row in requests)
+
+
+def test_cloud_meta_schedule_is_authenticated_scoped_and_cools_between_batches(client, fake, monkeypatch):
+    tid, _ = ready_workspace(client, fake)
+    monkeypatch.setenv('META_REFRESH_SCHEDULE_SECRET', 'test-scheduler-secret')
+    monkeypatch.setenv('META_REFRESH_SCHEDULE_TENANT', tid)
+    monkeypatch.setenv('META_REFRESH_SCHEDULE_ACCOUNT', 'act_222')
+    endpoint = '/api/internal/meta/scheduled-refresh'
+    headers = {'Authorization': 'Bearer test-scheduler-secret'}
+    initial = len(fake.calls)
+    assert client.post(endpoint).status_code == 401
+    assert client.post(endpoint, headers=headers).status_code == 409
+    monkeypatch.setenv('META_REFRESH_SCHEDULE_ACCOUNT', 'act_111')
+    assert client.post(endpoint, headers=headers).status_code == 409
+    assert len(fake.calls) == initial
+    old = (datetime.now(timezone.utc) - timedelta(hours=4)).isoformat(timespec='seconds')
+    with main.connect() as db:
+        db.execute("INSERT INTO provider_snapshots(tenant_id,provider,payload,updated_at) VALUES(?,?,?,?)",
+                   (tid, 'meta', '{"ad_account_id":"act_111","range":"last_30_days"}', old))
+    assert client.post(endpoint, headers=headers).status_code == 409
+    assert len(fake.calls) == initial
+    _, ref = main.meta_request_identity(tid)
+    for _ in range(7):
+        main.meta_request_log(tid, ref, 'GET', 'act_111/insights', {}, 1, 'success', 200, '', 0, 1, {}, '')
+    with main.connect() as db:
+        db.execute("UPDATE meta_api_requests SET created_at=? WHERE tenant_id=?", (old, tid))
+    monkeypatch.setattr(main, 'meta_graph', REAL_META_GRAPH)
+    monkeypatch.setattr(main.httpx, 'get', lambda url, *, params, timeout:
+                        httpx.Response(200, json=fake('GET', url.split('/', 4)[4], params['access_token'], params)))
+    result = client.post(endpoint, headers=headers)
+    assert result.status_code == 200, result.text
+    assert result.json()['request_count'] == 7 and len(fake.calls) == initial + 7
+    assert client.post(endpoint, headers=headers).status_code == 204
+    assert len(fake.calls) == initial + 7 and not fake.posts()
 
 
 def test_meta_errors_are_classified_and_expired_tokens_require_reconnect(client, fake):
