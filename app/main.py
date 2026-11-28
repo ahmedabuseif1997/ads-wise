@@ -2954,6 +2954,10 @@ def workspace(tenant_id: str, user=Depends(tenant_member)):
     integrations = {item['provider']: {k:v for k,v in item.items() if k != 'provider'} for item in connections}
     growth_connection = integrations.get('google_growth')
     growth_payload = json.loads(growth_snapshot['payload']) if growth_snapshot else None
+    google_payload = json.loads(google_snapshot['payload']) if google_snapshot else None
+    google_account = integrations.get('google', {}).get('customer_id')
+    if google_payload and google_payload.get('customer_id') and google_payload['customer_id'] != google_account:
+        google_payload = None
     return {'tenant':t,'settings':{'mode':settings['mode'],'stopped':bool(settings['stopped']),
             'tenant_paused':bool(settings['tenant_paused']),'ai_paused':bool(settings['ai_paused']),
             'budget_limit_aed':f"{Decimal(settings['budget_limit_fils'])/100:.2f}",
@@ -2963,7 +2967,7 @@ def workspace(tenant_id: str, user=Depends(tenant_member)):
             'audit':[{**x,'detail':json.loads(x['detail'])} for x in logs],
             'integrations':{p:integrations.get(p, {'status':'not_connected'})
                             for p in ('google','meta','tiktok','google_growth')},
-            'google_metrics':json.loads(google_snapshot['payload']) if google_snapshot else None,
+            'google_metrics':google_payload,
             'tiktok_metrics':json.loads(tiktok_snapshot['payload']) if tiktok_snapshot else None,
             'growth_metrics':workspace_growth_snapshot(growth_payload, growth_connection),
             'tracking':{'meta_pixel_id':tracking['meta_pixel_id'] if tracking else '',
@@ -5368,6 +5372,74 @@ def disconnect_provider(tenant_id: str, provider: Literal['meta', 'tiktok'], use
     return {'ok': True}
 
 
+def google_audience_breakdowns(connection: dict, access_token: str, start_date, end_date) -> dict:
+    dimensions = {
+        'age': ('age_range_view', 'ad_group_criterion.age_range.type', ('adGroupCriterion', 'ageRange', 'type')),
+        'gender': ('gender_view', 'ad_group_criterion.gender.type', ('adGroupCriterion', 'gender', 'type')),
+        'location': ('user_location_view', 'user_location_view.country_criterion_id',
+                     ('userLocationView', 'countryCriterionId')),
+        'device': ('campaign', 'segments.device', ('segments', 'device')),
+        'network': ('campaign', 'segments.ad_network_type', ('segments', 'adNetworkType')),
+    }
+    country_names = {}
+    result = {}
+    for name, (resource, field, keys) in dimensions.items():
+        query = (f'SELECT {field}, metrics.impressions, metrics.clicks, metrics.cost_micros, metrics.conversions '
+                 f"FROM {resource} WHERE segments.date BETWEEN '{start_date.isoformat()}' AND '{end_date.isoformat()}'")
+        try:
+            batches = google_post(connection, access_token, 'googleAds:searchStream', {'query': query},
+                                  'Google Ads breakdown could not be loaded', timeout=12)
+        except HTTPException:
+            result[name] = {'status': 'unavailable', 'rows': []}
+            continue
+        groups = {}
+        for batch in batches:
+            for row in batch.get('results', []):
+                key = row
+                for part in keys:
+                    key = key.get(part) if isinstance(key, dict) else None
+                if key is None:
+                    continue
+                key = str(key)
+                item = groups.setdefault(key, {'impressions': 0, 'clicks': 0,
+                                               'cost_micros': 0, 'conversions': 0.0})
+                metrics = row.get('metrics') or {}
+                item['impressions'] += int(metrics.get('impressions') or 0)
+                item['clicks'] += int(metrics.get('clicks') or 0)
+                item['cost_micros'] += int(metrics.get('costMicros') or 0)
+                item['conversions'] += float(metrics.get('conversions') or 0)
+        if name == 'location':
+            ids = ','.join(key for key in groups if key.isascii() and key.isdecimal() and key != '0')
+            if ids:
+                try:
+                    geo = google_post(connection, access_token, 'googleAds:searchStream', {
+                        'query': 'SELECT geo_target_constant.id, geo_target_constant.name '
+                                 f'FROM geo_target_constant WHERE geo_target_constant.id IN ({ids})'},
+                        'Google Ads country names could not be loaded', timeout=12)
+                    country_names = {str(item['id']): item['name'] for batch in geo
+                                     for row in batch.get('results', [])
+                                     if (item := row.get('geoTargetConstant')) and 'id' in item and item.get('name')}
+                except HTTPException:
+                    pass
+        rows = []
+        for key, item in groups.items():
+            if name == 'location':
+                label = country_names.get(key, f'Country ID {key}') if key != '0' else 'Unknown'
+            else:
+                value = key.removeprefix('AGE_RANGE_') if name == 'age' else key
+                label = ('65+' if value == '65_UP' else 'Unknown' if value in ('UNKNOWN', 'UNDETERMINED', 'UNSPECIFIED')
+                         else value.replace('_', '–' if name == 'age' else ' ').title())
+            impressions, clicks = item['impressions'], item['clicks']
+            cost = Decimal(item.pop('cost_micros')) / Decimal(1_000_000)
+            rows.append({**item, 'key': key, 'label': label, 'cost': f'{cost:.2f}',
+                         'conversions': round(item['conversions'], 2),
+                         'ctr_percent': round(clicks * 100 / impressions, 2) if impressions else None,
+                         'average_cpc': f'{cost / clicks:.2f}' if clicks else None})
+        rows.sort(key=lambda row: (-row['clicks'], -row['impressions'], row['label']))
+        result[name] = {'status': 'available' if rows else 'empty', 'rows': rows}
+    return result
+
+
 @app.post('/api/workspaces/{tenant_id}/integrations/google/sync')
 def google_metrics_sync(tenant_id: str, range: str = 'last_30_days', force: bool = False,
                         user=Depends(tenant_writer)):
@@ -5391,14 +5463,15 @@ def google_metrics_sync(tenant_id: str, range: str = 'last_30_days', force: bool
             snapshot_row = qrow(db, "SELECT payload,updated_at FROM provider_snapshots "
                                 "WHERE tenant_id=? AND provider='google'", (tenant_id,))
         cached = fresh_provider_snapshot(snapshot_row, range)
-        if cached is not None:
+        if (cached is not None and cached.get('customer_id') == connection['customer_id'] and
+                'audience_breakdowns' in cached):
             return cached
     access_token = google_access_token(connection)
     start_date, end_date, period_label = ranges[range]
     query = ("SELECT campaign.id, campaign.name, campaign.status, campaign.advertising_channel_type, segments.date, "
              "metrics.impressions, metrics.clicks, metrics.cost_micros, metrics.conversions "
              f"FROM campaign WHERE segments.date BETWEEN '{start_date.isoformat()}' AND '{end_date.isoformat()}' "
-             "ORDER BY metrics.impressions DESC LIMIT 50")
+             "ORDER BY metrics.impressions DESC")
     batches = google_post(connection, access_token, 'googleAds:searchStream', {'query': query},
                           'Google Ads metrics could not be loaded')
 
@@ -5449,10 +5522,12 @@ def google_metrics_sync(tenant_id: str, range: str = 'last_30_days', force: bool
     }
     totals['ctr_percent'] = round(totals['clicks'] * 100 / totals['impressions'], 2) if totals['impressions'] else 0
     conversion_actions = google_conversion_actions(connection, access_token)
+    audience = google_audience_breakdowns(connection, access_token, start_date, end_date)
     snapshot = {'range':range,'period':period_label,'start_date':start_date.isoformat(),
                 'end_date':end_date.isoformat(),'currency':connection['currency_code'] or 'AED',
                 'synced_at':utcnow(),'totals':totals,'campaigns':campaigns,'daily':daily,
-                'conversion_actions':conversion_actions}
+                'customer_id':connection['customer_id'],'conversion_actions':conversion_actions,
+                'audience_breakdowns':audience}
     with connect() as db:
         db.execute('''INSERT INTO provider_snapshots(tenant_id,provider,payload,updated_at) VALUES(?,?,?,?)
                       ON CONFLICT(tenant_id,provider) DO UPDATE SET
