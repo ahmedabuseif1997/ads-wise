@@ -790,12 +790,29 @@ def test_google_oauth_connects_and_encrypts_refresh_token(client,monkeypatch):
             'metrics':{'impressions':'1000','clicks':'50',
             'costMicros':'2500000','conversions':3.5}}]}]),
         FakeResponse([{'results':[]}]),
+        FakeResponse([{'results':[
+            {'adGroupCriterion':{'ageRange':{'type':'AGE_RANGE_25_34'}},
+             'metrics':{'impressions':'100','clicks':'12','costMicros':'6000000','conversions':1}},
+            {'adGroupCriterion':{'ageRange':{'type':'AGE_RANGE_25_34'}},
+             'metrics':{'impressions':'50','clicks':'3','costMicros':'1500000','conversions':0.5}}]}]),
+        FakeResponse([{'results':[]}]),
+        FakeResponse([{'results':[{'userLocationView':{'countryCriterionId':'2036'},
+                                   'metrics':{'impressions':'100','clicks':'10'}}]}]),
+        FakeResponse([{'results':[{'geoTargetConstant':{'id':'2036','name':'Australia'}}]}]),
+        FakeResponse([{'results':[{'segments':{'device':'MOBILE'},'metrics':{'clicks':'7'}}]}]),
+        FakeResponse([{'results':[{'segments':{'adNetworkType':'SEARCH'},'metrics':{'clicks':'4'}}]}]),
     ])
     sync=client.post(f'/api/workspaces/{tid}/integrations/google/sync',headers=hdr,json={})
     assert sync.status_code==200
     assert sync.json()['totals']=={'impressions':1000,'clicks':50,'cost_aed':'2.50',
                                    'conversions':3.5,'ctr_percent':5.0}
     assert sync.json()['daily'][0]['date']=='2026-10-16'
+    breakdown = sync.json()['audience_breakdowns']
+    assert breakdown['age']['rows'][0] == {'key':'AGE_RANGE_25_34','label':'25–34',
+        'impressions':150,'clicks':15,'conversions':1.5,'cost':'7.50','ctr_percent':10.0,'average_cpc':'0.50'}
+    assert breakdown['location']['rows'][0]['label']=='Australia'
+    assert breakdown['device']['rows'][0]['label']=='Mobile'
+    assert breakdown['network']['rows'][0]['clicks']==4 and breakdown['gender']['status']=='empty'
     workspace=client.get(f'/api/workspaces/{tid}').json()
     assert workspace['live_metrics_available'] is True
     assert workspace['google_metrics']['campaigns'][0]['name']=='Massage Search'
@@ -863,8 +880,9 @@ def test_google_auto_sync_reuses_only_current_tenant_fresh_cache(client, monkeyp
     main.save_provider_connection(other, 'google', 'second-token', '222', 'Other Ads', 'AED', 'Asia/Dubai')
     main.save_provider_connection(tenant_id, 'google_growth', 'growth-token', 'accounts/1', 'First Growth')
     first_ads = {'range': 'last_30_days', 'period': 'Last 30 days', 'synced_at': main.utcnow(),
+                 'customer_id': '111', 'audience_breakdowns': {},
                  'totals': {'impressions': 111}, 'campaigns': [], 'daily': [], 'conversion_actions': []}
-    other_ads = {**first_ads, 'totals': {'impressions': 999}}
+    other_ads = {**first_ads, 'customer_id': '222', 'totals': {'impressions': 999}}
     growth = {'synced_at': main.utcnow(), 'errors': [], 'locations': [],
               'business_accounts': [{'name': 'accounts/1', 'accountName': 'First Growth'}],
               'search_console_sites': [], 'analytics_properties': []}

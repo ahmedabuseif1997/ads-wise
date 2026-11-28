@@ -47,7 +47,74 @@ function accountsV3(){accounts();const panel=$('viewContent').querySelector('.pa
 
 function tiktokMetricsPanel(data){if(!data)return '<div class="notice info" style="margin-top:14px">Connected. TikTok Ads data will appear after the first sync.</div>';const t=data.totals||{};return `<div class="grid kpis" style="margin-top:18px"><div class="card"><span class="title">Campaigns</span><div class="value">${Number(t.campaigns||0).toLocaleString()}</div></div><div class="card"><span class="title">Spend</span><div class="value">${esc(data.currency||'')} ${Number(t.spend||0).toLocaleString()}</div></div><div class="card"><span class="title">Impressions</span><div class="value">${Number(t.impressions||0).toLocaleString()}</div></div><div class="card"><span class="title">Clicks</span><div class="value">${Number(t.clicks||0).toLocaleString()}</div></div></div><p class="sub">TikTok Ads Manager synced ${esc(data.updated_at||'')}</p>`}
 function overviewV2(){overview();const integrations=state.workspace.integrations||{},connected=['google','meta','tiktok'].filter(provider=>integrations[provider]?.status==='connected'),accountCheck=[...document.querySelectorAll('.check')].find(item=>item.querySelector('b')?.textContent==='Advertising accounts'),emptyNotice=[...document.querySelectorAll('.notice.warning')].find(item=>item.textContent.includes('No live campaign metrics'));if(accountCheck){accountCheck.querySelector('.check-icon').textContent=connected.length?'✓':'○';accountCheck.querySelector('small').textContent=connected.length?`${connected.map(provider=>provider==='google'?'Google Ads':provider==='meta'?'Meta Ads':'TikTok Ads').join(', ')} connected to this workspace.`:'No advertising platform is connected to this workspace.'}if(emptyNotice&&connected.length){emptyNotice.className='notice info';emptyNotice.textContent='Live advertising data is available from the connected platforms. Campaign changes still require explicit confirmation.'}}
-function render(){if(!state.workspace)return;({overview:overviewV2,analytics:analyticsV2,seo,business:businessProfile,tracking,campaigns,approvals,assistant:assistantV2,accounts:accountsV4,settings,activity}[state.view]||overviewV2)();document.querySelectorAll('select[name="provider"]').forEach(select=>{if(!select.querySelector('option[value="tiktok"]'))select.insertAdjacentHTML('beforeend','<option value="tiktok">TikTok Ads</option>')})}
+function googleAudiencePanel(metrics) {
+  if (!metrics) return '';
+  const breakdowns = metrics.audience_breakdowns;
+  const currency = /^[A-Z]{3}$/.test(metrics.currency || '') ? metrics.currency : 'AED';
+  const number = value => Number(value || 0).toLocaleString();
+  const amount = value => value == null ? '—' : `${esc(currency)} ${number(value)}`;
+  const sections = [['age', 'Age ranges'], ['location', 'Country location'], ['gender', 'Gender'],
+                    ['device', 'Devices'], ['network', 'Ad networks']];
+  const report = ([key, label]) => {
+    const group = breakdowns[key];
+    if (!group?.rows?.length) return `<details><summary>${label}</summary><p class="sub">${group?.status === 'unavailable'
+      ? 'Google Ads could not return this breakdown.' : 'No rows for this reporting period.'}</p></details>`;
+    return `<details ${key === 'age' || key === 'location' ? 'open' : ''}><summary>${label}</summary>
+      <div class="table-wrap"><table class="table"><thead><tr><th scope="col">Segment</th><th scope="col">Clicks</th>
+      <th scope="col">Impressions</th><th scope="col">CTR</th><th scope="col">Spend</th><th scope="col">Avg. CPC</th>
+      <th scope="col">Conversions</th></tr></thead><tbody>${group.rows.map(row => `<tr><th scope="row">${esc(row.label)}</th>
+      <td>${number(row.clicks)}</td><td>${number(row.impressions)}</td><td>${row.ctr_percent == null ? '—' : number(row.ctr_percent) + '%'}</td>
+      <td>${amount(row.cost)}</td><td>${amount(row.average_cpc)}</td><td>${number(row.conversions)}</td></tr>`).join('')}
+      </tbody></table></div></details>`;
+  };
+  return `<div class="panel panel-pad" style="margin-top:18px"><h3>Google Ads audience breakdowns</h3>
+    <p class="sub">${esc(metrics.period)} · Aggregate data. Country is Google-reported location. Google Ads does not provide nationality.
+    Google may withhold some rows, so breakdown totals can differ from campaign totals.</p>
+    ${breakdowns ? sections.map(report).join('') : '<p>Refresh analytics to load the breakdowns.</p>'}</div>`;
+}
+
+function growthAdvicePanel() {
+  const ads = state.workspace.google_metrics;
+  const search = state.workspace.growth_metrics?.search_console;
+  const number = value => Number(value || 0).toLocaleString();
+  const reviewCampaign = [...(ads?.campaigns || [])].filter(row => row.clicks >= 30 && !Number(row.conversions))
+    .sort((a, b) => b.clicks - a.clicks)[0];
+  const country = ads?.audience_breakdowns?.location?.rows?.find(row => row.clicks >= 20 && row.label !== 'Unknown');
+  const query = [...(search?.top_queries || [])].filter(row => row.impressions >= 100 && row.clicks / row.impressions < 0.02)
+    .sort((a, b) => b.impressions - a.impressions)[0];
+  const priorityPage = [...(search?.top_pages || [])].filter(row => row.impressions >= 100)
+    .sort((a, b) => b.impressions - a.impressions)[0];
+  const adsTip = reviewCampaign
+    ? `${esc(reviewCampaign.name)} recorded ${number(reviewCampaign.clicks)} clicks and no recorded conversions. Check conversion tags, search intent, and the landing page before changing spend.`
+    : ads ? 'Compare conversion cost and volume across campaigns. Review tracking and use a longer period when results are sparse.'
+      : 'Connect Google Ads and sync performance to get campaign-specific suggestions.';
+  const locationTip = country ? `Review targeting for ${esc(country.label)} (${number(country.clicks)} clicks). Compare conversions and spend with the locations you serve before adjusting targeting.` : '';
+  const seoTip = query ? `“${esc(query.name)}” has ${number(query.impressions)} impressions and ${number(query.clicks)} clicks. Review which page ranks and test a title and description that better match that search.`
+    : search ? 'Use Search Console to find pages with sustained impressions and few clicks. Improve titles, page content, and internal links where they match search intent.'
+      : 'Connect a Search Console property and sync it to identify query and page opportunities.';
+  return `<div class="panel panel-pad" style="margin-top:18px"><h3>Growth recommendations</h3>
+    <div class="grid settings-grid">
+      <div><h4>Google Ads</h4><p>${adsTip}</p>${locationTip ? `<p>${locationTip}</p>` : ''}</div>
+      <div><h4>SEO</h4><p>${seoTip}</p></div>
+      <div><h4>GEO · AI search visibility</h4><p>Make key service and location information easy to find in visible page text.
+        Answer common customer questions directly, support important claims, and keep your business details consistent.</p>
+        ${priorityPage ? `<p>Start by reviewing <strong style="overflow-wrap:anywhere">${esc(priorityPage.name)}</strong>, which recorded ${number(priorityPage.impressions)} Search impressions in the selected property.</p>` : ''}
+        <p>Check indexing and make sure any structured data matches what visitors can read. Search Console includes Google AI feature traffic in its overall Web search report.</p>
+        <p><a href="https://developers.google.com/search/docs/appearance/ai-features" target="_blank" rel="noopener noreferrer">Google’s AI search guidance</a></p></div>
+    </div></div>`;
+}
+
+function analyticsWithAdvice() {
+  analyticsV2();
+  $('viewContent').insertAdjacentHTML('beforeend', googleAudiencePanel(state.workspace.google_metrics) + growthAdvicePanel());
+}
+
+function seoWithAdvice() {
+  seo();
+  $('viewContent').insertAdjacentHTML('beforeend', growthAdvicePanel());
+}
+
+function render(){if(!state.workspace)return;({overview:overviewV2,analytics:analyticsWithAdvice,seo:seoWithAdvice,business:businessProfile,tracking,campaigns,approvals,assistant:assistantV2,accounts:accountsV4,settings,activity}[state.view]||overviewV2)();document.querySelectorAll('select[name="provider"]').forEach(select=>{if(!select.querySelector('option[value="tiktok"]'))select.insertAdjacentHTML('beforeend','<option value="tiktok">TikTok Ads</option>')})}
 async function syncAnalyticsRange(range){if(state.busy)return;try{state.busy=true;state.analyticsRange=range;state.workspace.google_metrics=await req(`/api/workspaces/${encodeURIComponent(state.tenant)}/integrations/google/sync?range=${encodeURIComponent(range)}&force=true`,'POST',{});render();toast(`${state.workspace.google_metrics.period} analytics loaded.`)}catch(e){toast(e.message,true)}finally{state.busy=false}}
 async function heatmapAction(act,page=''){if(state.busy)return;try{state.busy=true;const base=`/api/workspaces/${encodeURIComponent(state.tenant)}/heatmap`;if(act==='heatmap-clear'){if(!confirm('Delete all heatmap events for this workspace? This cannot be undone.'))return;await req(base,'DELETE',{});await loadTenant(state.tenant);toast('Heatmap data deleted.');return}state.workspace.heatmap=await req(`${base}?page=${encodeURIComponent(page)}`);render()}catch(e){toast(e.message,true)}finally{state.busy=false}}
 async function seedAnalysis(){if(state.busy)return;if(!confirm('Send this workspace’s aggregate campaign and website metrics to Seed for advisory analysis? No live changes will be made.'))return;try{state.busy=true;toast('Seed is analyzing current performance…');const result=await req(`/api/workspaces/${encodeURIComponent(state.tenant)}/agent/performance-analysis`,'POST',{});state.workspace.seed_analysis={analysis:result.analysis,model:result.model,created_at:result.created_at};render();toast(result.cached?'Current Seed analysis loaded.':'New Seed analysis completed.')}catch(e){toast(e.message,true)}finally{state.busy=false}}
