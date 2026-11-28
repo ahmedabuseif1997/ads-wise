@@ -1,0 +1,33 @@
+name: Guarded Meta refresh
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: adswise-guarded-meta-refresh
+  cancel-in-progress: false
+jobs:
+  refresh:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      ADSWISE_SCHEDULE_SECRET: ${{ secrets.META_REFRESH_SCHEDULE_SECRET }}
+    steps:
+      - name: Check eligibility and run the guarded refresh
+        shell: bash
+        run: |
+          if [[ -z "$ADSWISE_SCHEDULE_SECRET" ]]; then
+            echo 'Cloud refresh is disabled until its dedicated secret is configured.'
+            exit 0
+          fi
+          status="$(curl --silent --show-error --max-time 110 --output /dev/null \
+            --write-out '%{http_code}' --request POST \
+            --header @<(printf 'Authorization: Bearer %s\n' "$ADSWISE_SCHEDULE_SECRET") \
+            https://ads-wise.com/api/internal/meta/scheduled-refresh)"
+          case "$status" in
+            200) echo 'Guarded Meta refresh completed.' ;;
+            204) echo 'No refresh due or a refresh is already in progress.' ;;
+            *) echo "Guarded Meta refresh paused or failed (HTTP $status)."; exit 1 ;;
+          esac
