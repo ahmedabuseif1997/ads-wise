@@ -43,6 +43,10 @@ async def smoke():
                 await asyncio.sleep(0.5)
                 await route.fulfill(json={**metrics, 'synced_at': '2026-11-30T00:00:00',
                                           'daily': [{'date': '2026-11-30', 'clicks': 23, 'cost_aed': '7'}]})
+            elif path.endswith('/integrations/google/ad-status'):
+                await route.fulfill(json={'checked_at': '2026-11-30T00:00:00', 'ads': [
+                    {'id': '1', 'name': 'Ready ad', 'status': 'ENABLED', 'primary_status': 'ELIGIBLE'},
+                    {'id': '2', 'name': 'Paused ad', 'status': 'PAUSED', 'primary_status': 'PAUSED'}]})
             elif path.endswith('/integrations/google-growth/sync'):
                 await release_growth.wait()
                 await route.fulfill(json={'synced_at': '2026-11-30T00:00:00'})
@@ -66,6 +70,9 @@ async def smoke():
         await page.mouse.move(1, 1)
         await point.focus()
         await expect(tip).to_be_visible(timeout=100)
+        await page.get_by_role('button', name='Load ad status').click()
+        await expect(page.get_by_role('row').filter(has_text='Ready ad')).to_contain_text('Active · eligible')
+        await expect(page.get_by_role('row').filter(has_text='Paused ad')).to_contain_text('paused')
         release_growth.set()
         assert not errors, errors
         await browser.close()

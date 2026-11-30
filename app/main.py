@@ -15,6 +15,7 @@ import sqlite3
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from decimal import Decimal, InvalidOperation
@@ -2917,7 +2918,7 @@ def heatmap_report(tenant_id: str, page: str = '', range_days: int = 30) -> dict
 
 
 @app.get('/api/workspaces/{tenant_id}')
-def workspace(tenant_id: str, user=Depends(tenant_member)):
+def workspace(tenant_id: str, include_heatmap: bool = True, user=Depends(tenant_member)):
     with connect() as db:
         t = qrow(db, 'SELECT id,name FROM tenants WHERE id=?', (tenant_id,))
         settings = qrow(db, 'SELECT * FROM tenant_settings WHERE tenant_id=?', (tenant_id,))
@@ -2928,10 +2929,11 @@ def workspace(tenant_id: str, user=Depends(tenant_member)):
         connections = qrows(db, '''SELECT provider,customer_id,login_customer_id,account_name,currency_code,time_zone,
                                    status,connected_at,updated_at FROM provider_connections WHERE tenant_id=?''',
                             (tenant_id,))
-        google_snapshot = qrow(db, "SELECT payload FROM provider_snapshots WHERE tenant_id=? AND provider='google'",
-                               (tenant_id,))
-        growth_snapshot = qrow(db, "SELECT payload FROM provider_snapshots WHERE tenant_id=? AND provider='google_growth'",
-                               (tenant_id,))
+        snapshots = {row['provider']: row for row in qrows(
+            db, "SELECT provider,payload FROM provider_snapshots WHERE tenant_id=? "
+                "AND provider IN ('google','google_growth','meta','tiktok')", (tenant_id,))}
+        google_snapshot, growth_snapshot, meta_snapshot, tiktok_snapshot = (
+            snapshots.get(provider) for provider in ('google', 'google_growth', 'meta', 'tiktok'))
         tracking = qrow(db, 'SELECT * FROM tracking_configs WHERE tenant_id=?', (tenant_id,))
         publications = qrows(db, '''SELECT campaign_id,provider,version,remote_name,remote_resource,status,last_error,
                                     created_at,updated_at FROM provider_publications WHERE tenant_id=?''',
@@ -2942,10 +2944,6 @@ def workspace(tenant_id: str, user=Depends(tenant_member)):
                               u.email''', (tenant_id,))
         latest_analysis = qrow(db, '''SELECT provider,model,analysis,created_at FROM performance_analyses
                                      WHERE tenant_id=? ORDER BY created_at DESC LIMIT 1''', (tenant_id,))
-        meta_snapshot = qrow(db, "SELECT payload FROM provider_snapshots WHERE tenant_id=? AND provider='meta'",
-                             (tenant_id,))
-        tiktok_snapshot = qrow(db, "SELECT payload FROM provider_snapshots WHERE tenant_id=? AND provider='tiktok'",
-                               (tenant_id,))
     meta_connection_row = next((item for item in connections if item['provider'] == 'meta'), None)
     count = {s:sum(c['status']==s for c in campaigns) for s in ['draft','pending','approved','rejected','archived']}
     total_authorized = sum(c['budget_fils'] for c in campaigns if c['status']=='approved')
@@ -2977,7 +2975,7 @@ def workspace(tenant_id: str, user=Depends(tenant_member)):
                         'heatmaps_enabled':bool(tracking['heatmaps_enabled']) if tracking else False,
                         'allowed_domains':json.loads(tracking['allowed_domains']) if tracking else [],
                         'updated_at':tracking['updated_at'] if tracking else ''},
-            'heatmap':heatmap_report(tenant_id),
+            'heatmap':heatmap_report(tenant_id) if include_heatmap else None,
             'seed_analysis':{**latest_analysis, 'analysis':json.loads(latest_analysis['analysis'])}
                             if latest_analysis else None,
             'meta':meta_workspace_summary(tenant_id, meta_connection_row, meta_snapshot),
@@ -4277,6 +4275,8 @@ def meta_metrics_sync(tenant_id: str, range: str = 'last_30_days', force: bool =
                 'start_date': start_date.isoformat(), 'end_date': end_date.isoformat(),
                 'currency': connection['currency_code'] or 'AED', 'synced_at': utcnow(), 'totals': totals,
                 'campaigns': rows, 'daily': sorted(daily, key=lambda item: item['date']),
+                'ads': [{key: row.get(key, '') for key in ('id', 'name', 'status', 'effective_status', 'campaign_id')}
+                        for row in ad_rows if row.get('id')],
                 'asset_inventory': {'campaigns': len(campaign_rows), 'ad_sets': len(adset_rows),
                                     'ads': len(ad_rows)},
                 'delivery_coverage': {'campaigns': len(insight_rows), 'ad_sets': len(adset_insight_rows),
@@ -5372,6 +5372,30 @@ def disconnect_provider(tenant_id: str, provider: Literal['meta', 'tiktok'], use
     return {'ok': True}
 
 
+@app.get('/api/workspaces/{tenant_id}/integrations/google/ad-status')
+def google_ad_status(tenant_id: str, user=Depends(tenant_member)):
+    connection = google_connection(tenant_id)
+    access_token = google_access_token(connection)
+    query = ('SELECT campaign.name, ad_group.name, ad_group_ad.ad.id, ad_group_ad.ad.name, '
+             'ad_group_ad.ad.type, ad_group_ad.status, ad_group_ad.primary_status FROM ad_group_ad '
+             "WHERE ad_group_ad.status != 'REMOVED' ORDER BY campaign.name, ad_group.name")
+    batches = google_post(connection, access_token, 'googleAds:searchStream', {'query': query},
+                          'Google Ads delivery status could not be loaded')
+    ads = []
+    for batch in batches:
+        for row in batch.get('results', []):
+            group_ad = row.get('adGroupAd') or {}
+            ad = group_ad.get('ad') or {}
+            if not ad.get('id'):
+                continue
+            ads.append({'id': str(ad['id']), 'name': ad.get('name') or '',
+                        'type': ad.get('type') or '', 'campaign': (row.get('campaign') or {}).get('name', ''),
+                        'ad_group': (row.get('adGroup') or {}).get('name', ''),
+                        'status': group_ad.get('status', 'UNKNOWN'),
+                        'primary_status': group_ad.get('primaryStatus', 'UNKNOWN')})
+    return {'ads': ads, 'checked_at': utcnow()}
+
+
 def google_audience_breakdowns(connection: dict, access_token: str, start_date, end_date) -> dict:
     dimensions = {
         'age': ('age_range_view', 'ad_group_criterion.age_range.type', ('adGroupCriterion', 'ageRange', 'type')),
@@ -5381,15 +5405,24 @@ def google_audience_breakdowns(connection: dict, access_token: str, start_date, 
         'device': ('campaign', 'segments.device', ('segments', 'device')),
         'network': ('campaign', 'segments.ad_network_type', ('segments', 'adNetworkType')),
     }
-    country_names = {}
-    result = {}
-    for name, (resource, field, keys) in dimensions.items():
+    def fetch(dimension):
+        resource, field, _ = dimension
         query = (f'SELECT {field}, metrics.impressions, metrics.clicks, metrics.cost_micros, metrics.conversions '
                  f"FROM {resource} WHERE segments.date BETWEEN '{start_date.isoformat()}' AND '{end_date.isoformat()}'")
         try:
-            batches = google_post(connection, access_token, 'googleAds:searchStream', {'query': query},
-                                  'Google Ads breakdown could not be loaded', timeout=12)
+            return google_post(connection, access_token, 'googleAds:searchStream', {'query': query},
+                               'Google Ads breakdown could not be loaded', timeout=12)
         except HTTPException:
+            return None
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        reports = dict(zip(dimensions, pool.map(fetch, dimensions.values())))
+
+    country_names = {}
+    result = {}
+    for name, (_, _, keys) in dimensions.items():
+        batches = reports[name]
+        if batches is None:
             result[name] = {'status': 'unavailable', 'rows': []}
             continue
         groups = {}

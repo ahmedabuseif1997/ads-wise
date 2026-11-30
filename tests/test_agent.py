@@ -790,18 +790,25 @@ def test_google_oauth_connects_and_encrypts_refresh_token(client,monkeypatch):
             'metrics':{'impressions':'1000','clicks':'50',
             'costMicros':'2500000','conversions':3.5}}]}]),
         FakeResponse([{'results':[]}]),
-        FakeResponse([{'results':[
+    ])
+    breakdown_results = {
+        'ad_group_criterion.age_range.type': FakeResponse([{'results':[
             {'adGroupCriterion':{'ageRange':{'type':'AGE_RANGE_25_34'}},
              'metrics':{'impressions':'100','clicks':'12','costMicros':'6000000','conversions':1}},
             {'adGroupCriterion':{'ageRange':{'type':'AGE_RANGE_25_34'}},
              'metrics':{'impressions':'50','clicks':'3','costMicros':'1500000','conversions':0.5}}]}]),
-        FakeResponse([{'results':[]}]),
-        FakeResponse([{'results':[{'userLocationView':{'countryCriterionId':'2036'},
+        'ad_group_criterion.gender.type': FakeResponse([{'results':[]}]),
+        'user_location_view.country_criterion_id': FakeResponse([{'results':[{'userLocationView':{'countryCriterionId':'2036'},
                                    'metrics':{'impressions':'100','clicks':'10'}}]}]),
-        FakeResponse([{'results':[{'geoTargetConstant':{'id':'2036','name':'Australia'}}]}]),
-        FakeResponse([{'results':[{'segments':{'device':'MOBILE'},'metrics':{'clicks':'7'}}]}]),
-        FakeResponse([{'results':[{'segments':{'adNetworkType':'SEARCH'},'metrics':{'clicks':'4'}}]}]),
-    ])
+        'geo_target_constant.id': FakeResponse([{'results':[{'geoTargetConstant':{'id':'2036','name':'Australia'}}]}]),
+        'segments.device': FakeResponse([{'results':[{'segments':{'device':'MOBILE'},'metrics':{'clicks':'7'}}]}]),
+        'segments.ad_network_type': FakeResponse([{'results':[{'segments':{'adNetworkType':'SEARCH'},'metrics':{'clicks':'4'}}]}]),
+    }
+    def report_post(*args, **kwargs):
+        query = (kwargs.get('json') or {}).get('query', '')
+        field = query.split(' ', 2)[1].rstrip(',') if query.startswith('SELECT ') else ''
+        return breakdown_results[field] if field in breakdown_results else next(responses)
+    monkeypatch.setattr(main.httpx, 'post', report_post)
     sync=client.post(f'/api/workspaces/{tid}/integrations/google/sync',headers=hdr,json={})
     assert sync.status_code==200
     assert sync.json()['totals']=={'impressions':1000,'clicks':50,'cost_aed':'2.50',
@@ -816,6 +823,21 @@ def test_google_oauth_connects_and_encrypts_refresh_token(client,monkeypatch):
     workspace=client.get(f'/api/workspaces/{tid}').json()
     assert workspace['live_metrics_available'] is True
     assert workspace['google_metrics']['campaigns'][0]['name']=='Massage Search'
+    assert client.get(f'/api/workspaces/{tid}?include_heatmap=false').json()['heatmap'] is None
+    monkeypatch.setattr(main, 'google_access_token', lambda connection: 'read-token')
+    with monkeypatch.context() as patch:
+        def fake_status(connection, token, path, payload, message):
+            assert connection['customer_id'] == '111' and token == 'read-token'
+            assert 'ad_group_ad.primary_status' in payload['query']
+            return [{'results': [{'campaign': {'name': 'Massage Search'}, 'adGroupAd': {
+                'ad': {'id': '55'}, 'status': 'ENABLED', 'primaryStatus': 'NOT_ELIGIBLE'}}]}]
+        patch.setattr(main, 'google_post', fake_status)
+        status = client.get(f'/api/workspaces/{tid}/integrations/google/ad-status')
+        assert status.status_code == 200
+        assert status.json()['ads'][0]['primary_status'] == 'NOT_ELIGIBLE'
+        assert status.json()['ads'][0]['status'] == 'ENABLED'
+    monkeypatch.setattr(main, 'google_access_token', real_google_access_token)
+    monkeypatch.setattr(main.httpx, 'post', lambda *args, **kwargs: next(responses))
 
     calls=[]
     conversion_rows=[{'conversionAction':{'id':'11','name':'Spa Ads Agent — Completed Booking',
