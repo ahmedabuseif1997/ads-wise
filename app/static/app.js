@@ -11,14 +11,94 @@ function applyProductTheme(theme){const selected=theme==='light'?'light':'dark';
 try{applyProductTheme(localStorage.getItem(themeKey)||'dark')}catch{applyProductTheme('dark')}
 function toast(text,bad=false){const el=$('toast');el.textContent=text;el.className=`toast${bad?' bad':''}`;clearTimeout(toastTimeout);toastTimeout=setTimeout(()=>el.classList.add('hidden'),4800)}
 async function req(url,method='GET',body){let opt={method,credentials:'same-origin',headers:{}};if(body!==undefined){opt.headers['Content-Type']='application/json';opt.body=JSON.stringify(body)}if(method!=='GET'&&state.boot?.csrf){opt.headers['X-CSRF-Token']=state.boot.csrf}let r;try{r=await fetch(url,opt)}catch{throw Error('Network unavailable. Check your connection.')}const x=await r.json().catch(()=>({}));if(!r.ok)throw Error(typeof x.detail==='string'?x.detail:`Request failed (${r.status})`);return x}
-function showAuth(){state.boot=null;$('app').classList.add('hidden');$('login').classList.remove('hidden')}
+function showAuth(){tenantLoadVersion++;state.boot=null;state.workspace=null;state.tenantLoading=false;$('appBootStatus')?.classList.add('hidden');$('app').classList.add('hidden');$('login').classList.remove('hidden')}
 function setMobileMenu(open){document.body.classList.toggle('mobile-menu-open',open);$('mobileMenuButton')?.setAttribute('aria-expanded',String(open));}
 function showApp(){ $('login').classList.add('hidden');$('app').classList.remove('hidden');$('userEmail').textContent=state.boot.user.email;$('userRoleLabel').textContent=state.boot.super_admin?'Super Admin':'Workspace Owner';$('superAdminLink').classList.toggle('hidden',!state.boot.super_admin);const sel=$('tenantSelect');sel.innerHTML=state.boot.tenants.map(t=>`<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('');if(!state.tenant || !state.boot.tenants.some(t=>t.id===state.tenant))state.tenant=state.boot.tenants[0]?.id;sel.value=state.tenant;}
-async function refresh(){state.boot=await req('/api/bootstrap');showApp();if(state.tenant)await loadTenant(state.tenant)}
-async function loadTenant(id){const requested=String(id||''),version=++tenantLoadVersion;if(!requested)return false;state.tenantLoading=true;$('tenantSelect').value=requested;try{const workspace=await req(`/api/workspaces/${encodeURIComponent(requested)}`);if(version!==tenantLoadVersion)return false;if(workspace?.tenant?.id!==requested)throw Error('Workspace response did not match the selected workspace.');state.tenant=requested;state.workspace=workspace;if(workspace.google_metrics?.range)state.analyticsRange=workspace.google_metrics.range;const url=new URL(location.href);url.searchParams.set('tenant',requested);history.replaceState({},'',url.pathname+url.search+url.hash);render();return true}finally{if(version===tenantLoadVersion)state.tenantLoading=false}}
+async function refresh(){
+  const requested = state.boot ? null : state.tenant;
+  // With a workspace in the URL, overlap both authenticated reads. Bootstrap still decides what may render.
+  const preload = requested && req(`/api/workspaces/${encodeURIComponent(requested)}`)
+    .then(value => ({value}), error => ({error}));
+  state.boot = await req('/api/bootstrap');
+  showApp();
+  $('appBootStatus')?.classList.add('hidden');
+  if (state.tenant) await loadTenant(state.tenant, state.tenant === requested ? preload : null);
+}
+
+async function loadTenant(id, preload = null){
+  const requested = String(id || '');
+  if (!requested) return false;
+  const version = ++tenantLoadVersion;
+  const changingWorkspace = state.workspace?.tenant?.id !== requested;
+  state.tenantLoading = true;
+  $('tenantSelect').value = requested;
+  if (changingWorkspace) {
+    $('headAction').replaceChildren();
+    $('viewContent').innerHTML = '<div class="panel panel-pad" role="status">Loading workspace…</div>';
+  }
+  try {
+    const pending = preload ? await preload : {value: await req(`/api/workspaces/${encodeURIComponent(requested)}`)};
+    if (version !== tenantLoadVersion) return false;
+    if (pending.error) throw pending.error;
+    const workspace = pending.value;
+    if (workspace?.tenant?.id !== requested) throw Error('Workspace response did not match the selected workspace.');
+    state.tenant = requested;
+    state.workspace = workspace;
+    state.analyticsRange = workspace.google_metrics?.range || 'last_30_days';
+    const url = new URL(location.href);
+    url.searchParams.set('tenant', requested);
+    history.replaceState({}, '', url.pathname + url.search + url.hash);
+    state.tenantLoading = false;
+    render();
+    return true;
+  } catch (error) {
+    if (version !== tenantLoadVersion) return false;
+    state.tenantLoading = false;
+    if (state.workspace) {
+      $('tenantSelect').value = state.workspace.tenant.id;
+      render();
+    }
+    throw error;
+  } finally {
+    if (version === tenantLoadVersion) state.tenantLoading = false;
+  }
+}
 function tenantReady(id=state.tenant){return !!id&&!state.tenantLoading&&state.workspace?.tenant?.id===id&&$('tenantSelect')?.value===id}
 // Meta refreshes only when the owner explicitly chooses Sync Meta, so reloads never consume its API quota or cooling window.
-async function autoSyncConnectedData(){const workspace=state.workspace,tenant=state.tenant;if(!workspace||!tenant)return;const jobs=[];if(workspace.integrations?.google?.status==='connected')jobs.push(req(`/api/workspaces/${encodeURIComponent(tenant)}/integrations/google/sync?range=${encodeURIComponent(state.analyticsRange)}`,'POST',{}).then(data=>['google_metrics',data]));if(workspace.integrations?.google_growth?.status==='connected')jobs.push(req(`/api/workspaces/${encodeURIComponent(tenant)}/integrations/google-growth/sync`,'POST',{}).then(data=>['growth_metrics',data]));if(workspace.integrations?.tiktok?.status==='connected')jobs.push(req(`/api/workspaces/${encodeURIComponent(tenant)}/integrations/tiktok/sync`,'POST',{}).then(data=>['tiktok_metrics',data]));if(!jobs.length)return;document.body.classList.add('data-syncing');const results=await Promise.allSettled(jobs);if(state.tenant===tenant){for(const result of results)if(result.status==='fulfilled'){const [key,value]=result.value;state.workspace[key]=value}render()}document.body.classList.remove('data-syncing')}
+const refreshingWorkspaces = new WeakSet();
+async function autoSyncConnectedData(){
+  const {workspace, tenant, analyticsRange} = state;
+  if (!workspace || !tenant || refreshingWorkspaces.has(workspace)) return;
+  const reports = [
+    ['google', 'google_metrics', `google/sync?range=${encodeURIComponent(analyticsRange)}`, ['overview','analytics','accounts','seo']],
+    ['google_growth', 'growth_metrics', 'google-growth/sync', ['seo','business']],
+    ['tiktok', 'tiktok_metrics', 'tiktok/sync', ['analytics','accounts']],
+  ].filter(([provider]) => workspace.integrations?.[provider]?.status === 'connected');
+  if (!reports.length) return;
+  refreshingWorkspaces.add(workspace);
+  let renderFrame = null;
+  const affectedViews = new Set();
+  try {
+    await Promise.allSettled(reports.map(async ([, key, path, views]) => {
+      const previous = workspace[key];
+      const value = await req(`/api/workspaces/${encodeURIComponent(tenant)}/integrations/${path}`, 'POST', {});
+      if (state.workspace !== workspace || !state.boot || workspace[key] !== previous ||
+          (key === 'google_metrics' && state.analyticsRange !== analyticsRange)) return;
+      // A cache hit sends the same immutable snapshot. Keep the existing DOM and hover state.
+      if (previous?.synced_at && previous.synced_at === value?.synced_at) return;
+      workspace[key] = value;
+      views.forEach(view => affectedViews.add(view));
+      if (renderFrame !== null) return;
+      renderFrame = requestAnimationFrame(() => {
+        renderFrame = null;
+        if (state.workspace === workspace && state.boot && affectedViews.has(state.view)) render();
+        affectedViews.clear();
+      });
+    }));
+  } finally {
+    refreshingWorkspaces.delete(workspace);
+  }
+}
 function section(name,title,subtitle,action=''){ $('currentBread').textContent=name.toUpperCase();$('pageEyebrow').textContent=name==='Overview'?'CAMPAIGN INTELLIGENCE':'GROWTH WORKSPACE';$('pageTitle').innerHTML=title;$('pageSubtitle').textContent=subtitle;$('headAction').innerHTML=action;document.querySelectorAll('.nav-item[data-view]').forEach(x=>x.classList.toggle('selected',x.dataset.view===state.view));$('approvalBadge').textContent=state.workspace?.counts?.pending?state.workspace.counts.pending:'';$('approvalBadge').style.display=state.workspace?.counts?.pending?'inline-block':'none'}
 function btn(label,action,style='secondary',attrs=''){return `<button type="button" class="${style}" data-action="${action}" ${attrs}>${label}</button>`}
 function badge(s){return `<span class="badge ${esc(s)}">${esc(s==='approved'?'Approved internally':s)}</span>`}
@@ -28,7 +108,46 @@ function campaigns(){const d=state.workspace;section('Campaigns',`Campaign <span
 function approvals(){const d=state.workspace;const pending=d.campaigns.filter(c=>c.status==='pending');section('Approvals',`Campaign <span class="accent">approvals.</span>`,`Review the scope, creative and planned budget before signing off.`);$('viewContent').innerHTML=`<div class="notice" style="margin-bottom:20px">Campaign approval below authorizes the plan and budget inside Adswise. Meta launches and live changes are approved separately in <b>Live Meta changes</b>, and only after Seed validation passes 100%.</div>${metaRequestsPanel()}<div class="panel"><div class="panel-heading"><h3>Pending decisions</h3><span class="badge pending">${pending.length} pending</span></div>${campaignTable(pending)}</div><div class="panel panel-pad" style="margin-top:20px"><h3>Approval rules</h3><div class="checklist"><div class="check"><span class="check-icon">✓</span><div><b>Owner confirmation</b><small>Approvals require the active owner session and CSRF validation.</small></div></div><div class="check"><span class="check-icon">✓</span><div><b>Workspace cap</b><small>Sum of internally approved budgets cannot exceed the configured allowance.</small></div></div><div class="check"><span class="check-icon">✓</span><div><b>Global stop</b><small>Emergency stop prevents new approvals and agent planning.</small></div></div></div></div>`}
 function assistant(){section('AI Campaign Studio',`A creative partner for <span class="accent">growth.</span>`,`Brief the agent, get a structured campaign proposal, and save it as a draft.`);$('viewContent').innerHTML=`<div class="grid ai-grid"><div class="panel panel-pad"><div class="agent-intro"><span>✦</span><h3>Campaign Strategy Assistant</h3><p>Turn your services and objectives into a thoughtful advertising plan. AI-generated outputs are drafts and always require review.</p><span class="pill">${state.boot.ai_configured?'AI model connected':'Template planning mode'}</span></div><form id="agentForm" class="form-fields"><label>Which service do you want to promote?<input name="service" required maxlength="120" placeholder="e.g., Deep tissue massage"></label><label>Advertising channel<select name="provider"><option value="meta">Meta Ads (Facebook & Instagram)</option><option value="google">Google Ads</option></select></label><label>Your primary objective<select name="objective"><option value="bookings">Increase bookings</option><option value="leads">Generate qualified enquiries</option><option value="traffic">Bring visitors to the booking website</option><option value="awareness">Increase local brand awareness</option></select></label><label>Proposed total budget (AED)<input name="budget_aed" type="number" min="1" step="0.01" value="500" required></label><label>Tell the agent your goal<textarea rows="5" name="brief" required maxlength="3000" placeholder="Example: Promote our 60-minute massage package to people near our Dubai branch. Do not offer discounts without my approval."></textarea></label><button class="primary" type="submit">✦ ${state.boot.ai_configured?'Generate AI campaign plan':'Generate planning template'} →</button></form></div><div class="panel panel-pad"><h3>Campaign plan</h3><p class="sub">Your strategy appears here. It never launches automatically.</p><div id="aiOutput" class="agent-output">${state.lastAI?esc(state.lastAI.plan):'No plan generated yet. Complete the brief on the left to get started.'}</div><div style="margin-top:18px;display:flex;gap:9px;flex-wrap:wrap">${state.lastAI?btn('Save plan as campaign draft','save-plan','primary'):''}<span class="badge">No ad spend</span></div><hr><span class="eyebrow">SAFETY BY DESIGN</span><p class="sub">Never assume generated promises, discounts, targeting, projected revenue or pricing are correct. Validate against your service catalogue and provider advertising rules.</p></div></div>`}
 function googleMetricsPanel(m){if(!m)return `<div class="panel panel-pad" style="margin-top:20px"><h3>Live Google Ads performance</h3><p class="sub">No metrics synced yet. Use “Sync last 30 days” above.</p></div>`;const t=m.totals||{},rows=m.campaigns||[],goals=m.conversion_actions||[];return `<div class="panel panel-pad" style="margin-top:20px"><div class="panel-heading" style="padding:0 0 16px"><div><h3>Live Google Ads performance</h3><p class="sub">${esc(m.period||'Google Ads')} · Synced ${esc((m.synced_at||'').replace('T',' ').slice(0,16))} UTC</p></div><span class="badge approved">Supervised controls</span></div><div class="stat-strip"><span>Impressions: ${Number(t.impressions||0).toLocaleString()}</span><span>Clicks: ${Number(t.clicks||0).toLocaleString()}</span><span>CTR: ${esc(t.ctr_percent||0)}%</span><span>Cost: ${esc(money(t.cost_aed||0))}</span><span>Conversions: ${esc(t.conversions||0)}</span></div>${rows.length?`<div class="table-wrap" style="margin-top:18px"><table class="table"><thead><tr><th>Campaign</th><th>Status / Type</th><th>Impressions</th><th>Clicks</th><th>Cost</th><th>Conversions</th><th>Control</th></tr></thead><tbody>${rows.map(c=>`<tr><td><strong>${esc(c.name)}</strong><small>ID ${esc(c.id)}</small></td><td>${esc(c.status)}<small>${esc(c.channel)}</small></td><td>${Number(c.impressions||0).toLocaleString()}</td><td>${Number(c.clicks||0).toLocaleString()}</td><td>${esc(money(c.cost_aed||0))}</td><td>${esc(c.conversions||0)}</td><td>${c.status==='ENABLED'?btn('Pause','google-campaign-pause','danger mini',`data-id="${esc(c.id)}"`):c.status==='PAUSED'?btn('Enable','google-campaign-enable','primary mini',`data-id="${esc(c.id)}"`):''}</td></tr>`).join('')}</tbody></table></div>`:'<div class="empty"><h3>No campaign activity</h3><p>Google returned no campaign metrics for the last 30 days.</p></div>'}<hr><div class="panel-heading" style="padding:0"><div><h3>Conversion goals</h3><p class="sub">Completed bookings, WhatsApp clicks and phone calls.</p></div>${btn(goals.length?'Recheck goals':'Set up all three','google-conversions-setup','secondary')}</div>${goals.length?`<div class="checklist">${goals.map(g=>`<div class="check"><span class="check-icon">✓</span><div><b>${esc(g.name)}</b><small>${esc(g.status)} · ${esc(g.type)} · Website tag installation required</small></div></div>`).join('')}</div>`:'<div class="notice warning">The three Google Ads conversion actions have not been configured yet.</div>'}</div>`}
-function trendChart(rows,key,color='#4169ff'){if(!rows.length)return '<div class="chart-empty">Sync Google Ads to load the daily trend.</div>';const vals=rows.map(x=>Number(x[key]||0)),max=Math.max(...vals,1),w=720,h=250,p=28,step=(w-p*2)/Math.max(rows.length-1,1),pts=vals.map((v,i)=>`${p+i*step},${h-p-(v/max)*(h-p*2)}`),area=`M ${p},${h-p} L ${pts.join(' L ')} L ${p+(rows.length-1)*step},${h-p} Z`;return `<svg class="trend-chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="${esc(key)} trend"><defs><linearGradient id="fill-${esc(key)}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${color}" stop-opacity=".25"/><stop offset="1" stop-color="${color}" stop-opacity=".02"/></linearGradient></defs>${[0,.25,.5,.75,1].map(v=>`<line x1="${p}" y1="${p+v*(h-p*2)}" x2="${w-p}" y2="${p+v*(h-p*2)}" stroke="#e1e5f4"/>`).join('')}<path d="${area}" fill="url(#fill-${esc(key)})"/><polyline points="${pts.join(' ')}" fill="none" stroke="${color}" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>${pts.map((pt,i)=>`<circle cx="${pt.split(',')[0]}" cy="${pt.split(',')[1]}" r="3" fill="${color}"><title>${esc(rows[i].date)}: ${esc(vals[i])}</title></circle>`).join('')}<text x="${p}" y="${h-5}" class="chart-label">${esc(rows[0].date.slice(5))}</text><text x="${w-p}" y="${h-5}" text-anchor="end" class="chart-label">${esc(rows.at(-1).date.slice(5))}</text></svg>`}
+function trendChart(rows, key, color = '#4169ff') {
+  if (!rows.length) return '<div class="chart-empty">Sync Google Ads to load the daily trend.</div>';
+  const w = 720, h = 250, p = 28;
+  const values = rows.map(row => Number(row[key]) || 0);
+  const max = Math.max(...values, 1);
+  const step = (w - 2 * p) / Math.max(rows.length - 1, 1);
+  const points = values.map((value, i) => ({
+    x: rows.length === 1 ? w / 2 : p + i * step,
+    y: h - p - Math.max(0, value) / max * (h - 2 * p),
+  }));
+  const coords = points.map(({x, y}) => `${x},${y}`);
+  const area = `M ${points[0].x},${h-p} L ${coords.join(' L ')} L ${points.at(-1).x},${h-p} Z`;
+  const zones = points.map(({x, y}, i) => {
+    const left = i === 0 ? p : x - step / 2;
+    const right = i === points.length - 1 ? w - p : x + step / 2;
+    const tooltipX = Math.max(p, Math.min(x + 10, w - p - 124));
+    const tooltipY = y < 75 ? y + 12 : y - 47;
+    const date = esc(rows[i].date);
+    const value = esc(values[i].toLocaleString(undefined, {maximumFractionDigits: 2}));
+    return `<g class="chart-point" tabindex="${i === 0 ? 0 : -1}" role="img" aria-label="${date}: ${value}">
+      <rect x="${left}" y="${p}" width="${right-left}" height="${h-2*p}" fill="transparent"/>
+      <circle cx="${x}" cy="${y}" r="3" fill="${color}"/>
+      <g class="chart-point-tooltip" aria-hidden="true">
+        <line x1="${x}" x2="${x}" y1="${p}" y2="${h-p}" stroke="${color}" stroke-dasharray="3 4"/>
+        <circle cx="${x}" cy="${y}" r="6" fill="${color}"/>
+        <rect x="${tooltipX}" y="${tooltipY}" width="124" height="40" rx="7"/>
+        <text x="${tooltipX+9}" y="${tooltipY+15}">${date}</text>
+        <text x="${tooltipX+9}" y="${tooltipY+31}" font-weight="700">${value}</text>
+      </g></g>`;
+  }).join('');
+  const label = key === 'cost_aed' ? 'Spend' : 'Clicks';
+  return `<svg class="trend-chart" viewBox="0 0 ${w} ${h}" role="group" aria-label="${label} trend">
+    <defs><linearGradient id="fill-${esc(key)}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${color}" stop-opacity=".25"/><stop offset="1" stop-color="${color}" stop-opacity=".02"/></linearGradient></defs>
+    ${[0,.25,.5,.75,1].map(v => `<line x1="${p}" y1="${p+v*(h-p*2)}" x2="${w-p}" y2="${p+v*(h-p*2)}" stroke="#e1e5f4"/>`).join('')}
+    <path d="${area}" fill="url(#fill-${esc(key)})"/>
+    <polyline points="${coords.join(' ')}" fill="none" stroke="${color}" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="${p}" y="${h-5}" class="chart-label">${esc(rows[0].date.slice(5))}</text>
+    <text x="${w-p}" y="${h-5}" text-anchor="end" class="chart-label">${esc(rows.at(-1).date.slice(5))}</text>
+    ${zones}</svg>`;
+}
 function campaignBars(rows){if(!rows.length)return '<div class="chart-empty">No campaign data available.</div>';const max=Math.max(...rows.map(x=>Number(x.clicks||0)),1);return `<div class="campaign-bars">${rows.map(c=>`<div class="bar-row"><div><b>${esc(c.name)}</b><small>${Number(c.impressions||0).toLocaleString()} impressions · ${esc(money(c.cost_aed||0))}</small></div><div class="bar-track"><i style="width:${Math.max(2,Number(c.clicks||0)*100/max)}%"></i></div><strong>${Number(c.clicks||0).toLocaleString()} clicks</strong></div>`).join('')}</div>`}
 function analytics(){const d=state.workspace,m=d.google_metrics,g=d.integrations?.google||{};section('Analytics',`Campaign <span class="accent">analytics.</span>`,`Live Google Ads performance for the last 30 days.`,g.status==='connected'?btn('↻ Refresh analytics','google-sync','primary'):'');if(!m){$('viewContent').innerHTML=`<div class="panel empty"><span class="empty-icon">⌁</span><h3>No analytics snapshot yet</h3><p>Connect Google Ads and sync the last 30 days to populate this dashboard.</p>${g.status==='connected'?btn('Sync now','google-sync','primary'):'<button class="secondary" data-view="accounts">Open Ad Accounts</button>'}</div>`;return}const t=m.totals||{},daily=m.daily||[],cpc=Number(t.clicks)?Number(t.cost_aed)/Number(t.clicks):0,cvr=Number(t.clicks)?Number(t.conversions)*100/Number(t.clicks):0;$('viewContent').innerHTML=`<div class="grid analytics-kpis"><div class="card"><span class="icon">◉</span><span class="title">Impressions</span><div class="value">${Number(t.impressions||0).toLocaleString()}</div><span class="tiny">Ad views</span></div><div class="card"><span class="icon">↗</span><span class="title">Clicks</span><div class="value">${Number(t.clicks||0).toLocaleString()}</div><span class="tiny">${esc(t.ctr_percent||0)}% click-through rate</span></div><div class="card"><span class="icon">د.إ</span><span class="title">Spend</span><div class="value">${esc(money(t.cost_aed||0))}</div><span class="tiny">${esc(money(cpc))} average CPC</span></div><div class="card"><span class="icon">✓</span><span class="title">Conversions</span><div class="value">${esc(t.conversions||0)}</div><span class="tiny">${cvr.toFixed(2)}% conversion rate</span></div></div><div class="grid analytics-grid"><div class="panel panel-pad"><div class="chart-head"><div><h3>Daily spend</h3><p class="sub">AED across all connected campaigns</p></div><span class="badge">30 days</span></div>${trendChart(daily,'cost_aed','#4169ff')}</div><div class="panel panel-pad"><div class="chart-head"><div><h3>Daily clicks</h3><p class="sub">Traffic generated from Google Ads</p></div><span class="badge">30 days</span></div>${trendChart(daily,'clicks','#32d7d5')}</div></div><div class="panel panel-pad" style="margin-top:18px"><div class="chart-head"><div><h3>Campaign comparison</h3><p class="sub">Clicks, impressions and spend by campaign</p></div><span class="badge approved">Live data</span></div>${campaignBars(m.campaigns||[])}</div><p class="analytics-note">Synced ${esc((m.synced_at||'').replace('T',' ').slice(0,16))} UTC · Conversion totals remain zero until website tracking tags are installed.</p>`}
 function accounts(){const d=state.workspace,g=d.integrations?.google||{status:'not_connected'},connected=g.status==='connected',authorized=g.status==='authorized';section('Ad Accounts',`Platform <span class="accent">connections.</span>`,`Connect and supervise official paid advertising accounts.`,connected?btn('↻ Sync last 30 days','google-sync','primary'):'');const accountText=connected?`${esc(g.account_name||'Google Ads account')} · Customer ${esc(g.customer_id)}${g.login_customer_id?` · Manager ${esc(g.login_customer_id)}`:''}`:authorized?'OAuth complete. Choose the Google Ads account for this workspace.':'Connect the Google user who can access this business’s Ads account.';$('viewContent').innerHTML=`<div class="notice ${connected?'info':'warning'}" style="margin-bottom:20px">${connected?`Google Ads account <b>${esc(g.customer_id)}</b> is securely connected to this workspace.`:authorized?'Google OAuth is authorized. Select the correct account before syncing or publishing.':'Connect Google Ads through the official authorization screen.'}</div><div class="grid settings-grid"><div class="panel panel-pad"><h3>Advertising platforms</h3><div class="provider"><span class="provider-logo">G</span><div class="details"><h4>Google Ads</h4><p>${accountText}</p></div><span class="badge ${connected?'approved':authorized?'pending':''}">${esc(connected?'Connected':authorized?'Account required':'Not connected')}</span></div><div style="display:flex;gap:9px;margin:12px 0 20px;flex-wrap:wrap">${authorized?btn('Choose Google Ads account','google-select-account','primary'):btn(connected?'Reconnect Google Ads':'Connect Google Ads','google-connect','primary')}${connected?btn('Set up 3 conversion goals','google-conversions-setup','secondary'):''}${connected||authorized?btn('Disconnect','google-disconnect','danger'):''}</div><div class="provider"><span class="provider-logo">M</span><div class="details"><h4>Meta Ads</h4><p>Facebook and Instagram integration is not connected.</p></div><span class="badge">Not connected</span></div></div><div class="panel panel-pad"><h3>Connection safeguards</h3><div class="checklist"><div class="check"><span class="check-icon">✓</span><div><b>Official Google OAuth</b><small>Authorization uses Google Accounts and the Google Ads scope.</small></div></div><div class="check"><span class="check-icon">✓</span><div><b>Encrypted refresh token</b><small>The long-lived credential is encrypted before database storage.</small></div></div><div class="check"><span class="check-icon">✓</span><div><b>Tenant-specific account</b><small>Each workspace must select an account accessible to its own Google login.</small></div></div><div class="check"><span class="check-icon">○</span><div><b>Website tags still required</b><small>Google conversion actions alone cannot record bookings, WhatsApp clicks or calls until their snippets are installed on the public website.</small></div></div></div></div></div>${connected?googleMetricsPanel(d.google_metrics):''}`}
@@ -114,7 +233,7 @@ function seoWithAdvice() {
   $('viewContent').insertAdjacentHTML('beforeend', growthAdvicePanel());
 }
 
-function render(){if(!state.workspace)return;({overview:overviewV2,analytics:analyticsWithAdvice,seo:seoWithAdvice,business:businessProfile,tracking,campaigns,approvals,assistant:assistantV2,accounts:accountsV4,settings,activity}[state.view]||overviewV2)();document.querySelectorAll('select[name="provider"]').forEach(select=>{if(!select.querySelector('option[value="tiktok"]'))select.insertAdjacentHTML('beforeend','<option value="tiktok">TikTok Ads</option>')})}
+function render(){if(!state.workspace||state.tenantLoading)return;({overview:overviewV2,analytics:analyticsWithAdvice,seo:seoWithAdvice,business:businessProfile,tracking,campaigns,approvals,assistant:assistantV2,accounts:accountsV4,settings,activity}[state.view]||overviewV2)();document.querySelectorAll('select[name="provider"]').forEach(select=>{if(!select.querySelector('option[value="tiktok"]'))select.insertAdjacentHTML('beforeend','<option value="tiktok">TikTok Ads</option>')})}
 async function syncAnalyticsRange(range){if(state.busy)return;try{state.busy=true;state.analyticsRange=range;state.workspace.google_metrics=await req(`/api/workspaces/${encodeURIComponent(state.tenant)}/integrations/google/sync?range=${encodeURIComponent(range)}&force=true`,'POST',{});render();toast(`${state.workspace.google_metrics.period} analytics loaded.`)}catch(e){toast(e.message,true)}finally{state.busy=false}}
 async function heatmapAction(act,page=''){if(state.busy)return;try{state.busy=true;const base=`/api/workspaces/${encodeURIComponent(state.tenant)}/heatmap`;if(act==='heatmap-clear'){if(!confirm('Delete all heatmap events for this workspace? This cannot be undone.'))return;await req(base,'DELETE',{});await loadTenant(state.tenant);toast('Heatmap data deleted.');return}state.workspace.heatmap=await req(`${base}?page=${encodeURIComponent(page)}`);render()}catch(e){toast(e.message,true)}finally{state.busy=false}}
 async function seedAnalysis(){if(state.busy)return;if(!confirm('Send this workspace’s aggregate campaign and website metrics to Seed for advisory analysis? No live changes will be made.'))return;try{state.busy=true;toast('Seed is analyzing current performance…');const result=await req(`/api/workspaces/${encodeURIComponent(state.tenant)}/agent/performance-analysis`,'POST',{});state.workspace.seed_analysis={analysis:result.analysis,model:result.model,created_at:result.created_at};render();toast(result.cached?'Current Seed analysis loaded.':'New Seed analysis completed.')}catch(e){toast(e.message,true)}finally{state.busy=false}}
@@ -129,7 +248,17 @@ async function providerAction(act){if(state.busy)return;const tenant=state.tenan
 async function growthAction(act){if(state.busy)return;const base=`/api/workspaces/${encodeURIComponent(state.tenant)}/integrations/google-growth`;try{state.busy=true;if(act==='growth-connect'){const x=await req(`${base}/start`,'POST',{});window.location.assign(x.authorization_url);return}if(act==='growth-disconnect'){if(!confirm('Disconnect Google Business Profile, Search Console and Analytics from this workspace?'))return;await req(`${base}/disconnect`,'POST',{});await loadTenant(state.tenant);toast('Google growth services disconnected.');return}state.workspace.growth_metrics=await req(`${base}/sync?force=true`,'POST',{});render();toast('Google Business Profile, Search Console and Analytics synced.')}catch(e){toast(e.message,true)}finally{state.busy=false}}
 async function init(){const q=new URLSearchParams(location.search),requestedView=q.get('view'),views=['overview','analytics','seo','business','tracking','campaigns','approvals','assistant','accounts','settings','activity'];if(q.get('tenant'))state.tenant=q.get('tenant');if(views.includes(requestedView))state.view=requestedView;if(q.has('google')||q.has('meta')||q.has('tiktok'))state.view='accounts';if(q.has('google_growth'))state.view='seo';try{await refresh();autoSyncConnectedData();for(const provider of ['google','google_growth','meta','tiktok'])if(q.has(provider)){const result=q.get(provider),name={google:'Google Ads',google_growth:'Google Growth',meta:'Meta Ads',tiktok:'TikTok Ads Manager'}[provider];if(provider==='meta'){const reason=q.get('reason')||'';toast(metaReasons[reason]||(result==='connected'?'Meta Ads connected.':result==='authorized'?'Meta authorized. Choose the ad account, Page, Instagram account and Pixel for this workspace.':'Meta authorization failed.'),result==='error'||reason==='permissions');history.replaceState({},'',location.pathname);break}toast(result==='connected'?`${name} connected successfully.`:result==='authorized'?`${name} authorized. Choose the ${provider==='google'?'Google Ads':'TikTok advertiser'} account for this workspace.`:`${name} authorization failed.`,result==='error');history.replaceState({},'',location.pathname);break}}catch(e){showAuth()}}
 document.addEventListener('click',ev=>{const feedback=ev.target.closest('button,a,[role="button"]');if(feedback){feedback.classList.remove('tap-feedback');void feedback.offsetWidth;feedback.classList.add('tap-feedback');setTimeout(()=>feedback.classList.remove('tap-feedback'),240)}const themeButton=ev.target.closest('[data-theme-toggle]');if(themeButton){applyProductTheme(document.documentElement.dataset.productTheme==='dark'?'light':'dark');return}const button=ev.target.closest('[data-action],[data-view]');if(!button)return;if(button.dataset.view){state.view=button.dataset.view;setMobileMenu(false);render();return}const act=button.dataset.action;if(act==='toggle-mobile-menu'){setMobileMenu(!document.body.classList.contains('mobile-menu-open'));return}if(act==='close-mobile-menu'){setMobileMenu(false);return}if(act==='copy-tracking-code'){navigator.clipboard.writeText($('trackingSnippet')?.textContent||'').then(()=>toast('Installation tag copied.')).catch(()=>toast('Copy the installation tag manually.',true));return}if(act==='suggest-audience')suggestAudience();else if(act==='analytics-range')syncAnalyticsRange(button.dataset.range);else if(act==='seed-analyze')seedAnalysis();else if(act==='heatmap-page'||act==='heatmap-clear')heatmapAction(act,button.dataset.page||'');else if(act.startsWith('growth-'))growthAction(act);else if(act==='google-select-account'||act==='close-google-account')googleAccountAction(act);else if(['tiktok-select-account','tiktok-sync','close-tiktok-account'].includes(act))tiktokAccountAction(act);else if(act==='publish-meta'||act==='close-meta-publish')metaPublishAction(act,button.dataset.id);else if(/^meta-(assets|health|sync|approve|reject|pause|enable|budget|page-posts|choose-post|clear-post)$/.test(act)||act==='close-meta-assets')metaAction(act,button.dataset.id);else if(/^((meta|tiktok)-(connect|disconnect))$/.test(act))providerAction(act);else if(act==='google-conversions-setup'||act==='google-campaign-pause'||act==='google-campaign-enable')googleAction(act,button.dataset.id);else action(act,button.dataset.id)});
-document.addEventListener('keydown',ev=>{if(ev.key==='Escape')setMobileMenu(false)});
+document.addEventListener('keydown',ev=>{
+  if(ev.key==='Escape')setMobileMenu(false);
+  const point=ev.target.closest?.('.chart-point');
+  if(!point||!['ArrowLeft','ArrowRight','Home','End'].includes(ev.key))return;
+  const points=[...point.closest('.trend-chart').querySelectorAll('.chart-point')];
+  const index=points.indexOf(point);
+  const next=ev.key==='Home'?points[0]:ev.key==='End'?points.at(-1):
+    points[index+(ev.key==='ArrowLeft'?-1:1)];
+  ev.preventDefault();
+  if(next&&next!==point){point.setAttribute('tabindex','-1');next.setAttribute('tabindex','0');next.focus()}
+});
 $('loginForm').addEventListener('submit',async ev=>{ev.preventDefault();const form=ev.currentTarget,f=new FormData(form);$('loginError').classList.add('hidden');try{await req('/api/login','POST',{email:f.get('email'),password:f.get('password')});form.reset();await refresh();autoSyncConnectedData()}catch(e){$('loginError').textContent=e.message;$('loginError').classList.remove('hidden')}});
 $('tenantSelect').addEventListener('change',async ev=>{try{if(await loadTenant(ev.target.value)){setMobileMenu(false);autoSyncConnectedData()}}catch(e){toast(e.message,true)}});
 $('campaignForm').elements.provider.addEventListener('change',updateAssetRequirements);
