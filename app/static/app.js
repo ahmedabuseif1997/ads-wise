@@ -17,7 +17,7 @@ function showApp(){ $('login').classList.add('hidden');$('app').classList.remove
 async function refresh(){
   const requested = state.boot ? null : state.tenant;
   // With a workspace in the URL, overlap both authenticated reads. Bootstrap still decides what may render.
-  const preload = requested && req(`/api/workspaces/${encodeURIComponent(requested)}`)
+  const preload = requested && req(`/api/workspaces/${encodeURIComponent(requested)}?include_heatmap=false`)
     .then(value => ({value}), error => ({error}));
   state.boot = await req('/api/bootstrap');
   showApp();
@@ -37,7 +37,9 @@ async function loadTenant(id, preload = null){
     $('viewContent').innerHTML = '<div class="panel panel-pad" role="status">Loading workspace…</div>';
   }
   try {
-    const pending = preload ? await preload : {value: await req(`/api/workspaces/${encodeURIComponent(requested)}`)};
+    const pending = preload ? await preload : {
+      value: await req(`/api/workspaces/${encodeURIComponent(requested)}?include_heatmap=false`),
+    };
     if (version !== tenantLoadVersion) return false;
     if (pending.error) throw pending.error;
     const workspace = pending.value;
@@ -223,9 +225,78 @@ function growthAdvicePanel() {
     </div></div>`;
 }
 
+const googleAdStatusByWorkspace = new WeakMap();
+
+function adStatusTable(ads, statusFor) {
+  if (!ads.length) return '<p class="sub">No ads in this report.</p>';
+  return `<div class="table-wrap"><table class="table"><thead><tr><th scope="col">Ad</th>
+    <th scope="col">Campaign / ad group</th><th scope="col">Status</th></tr></thead><tbody>
+    ${ads.map(ad => {
+      const [value, configured] = statusFor(ad);
+      const label = ({ELIGIBLE:'Active · eligible', ACTIVE:'Active', LIMITED:'Limited',
+        ENABLED:'Enabled · delivery unknown', DISABLED:'Inactive'})[value] || value.replaceAll('_', ' ').toLowerCase();
+      const tone = ['ACTIVE','ELIGIBLE'].includes(value) ? 'approved' : value === 'LIMITED' ? 'pending' : '';
+      const name = ad.name || (ad.type ? ad.type.replaceAll('_',' ').toLowerCase() : 'Ad');
+      return `<tr><th scope="row">${esc(name)}<small>ID ${esc(ad.id)}</small></th>
+        <td>${esc(ad.campaign || '—')}${ad.ad_group ? `<small>${esc(ad.ad_group)}</small>` : ''}</td>
+        <td><span class="badge ${tone}">${esc(label)}</span>
+        ${configured && configured !== value ? `<small>Setting: ${esc(configured.toLowerCase())}</small>` : ''}</td></tr>`;
+    }).join('')}</tbody></table></div>`;
+}
+
+function adDeliveryPanel() {
+  const workspace = state.workspace;
+  const google = googleAdStatusByWorkspace.get(workspace);
+  const meta = workspace.meta?.metrics;
+  const tiktok = workspace.tiktok_metrics;
+  const sections = [];
+  if (workspace.integrations?.google?.status === 'connected') {
+    sections.push(`<div><h4>Google Ads</h4><button class="secondary mini" type="button" data-google-ad-status
+      ${google?.loading ? 'disabled' : ''}>${google?.loading ? 'Checking…' : google?.ads ? 'Refresh ad status' : 'Load ad status'}</button>
+      ${google?.error ? `<p class="sub" role="status">${esc(google.error)}</p>` : ''}
+      ${google?.ads ? `<p class="sub">Checked ${esc(google.checked_at)}</p>` +
+        adStatusTable(google.ads, ad => [ad.primary_status || 'UNKNOWN', ad.status]) : ''}</div>`);
+  }
+  if (workspace.integrations?.meta?.status === 'connected') {
+    sections.push(`<div><h4>Meta Ads</h4>${meta?.ads ? `<p class="sub">Last sync ${esc(meta.synced_at)}</p>` +
+      adStatusTable(meta.ads.map(ad => ({...ad,campaign:(meta.campaigns || []).find(c => c.id === ad.campaign_id)?.name})),
+        ad => [ad.effective_status || 'UNKNOWN', ad.status]) : '<p class="sub">Ad statuses appear after the next Meta sync.</p>'}</div>`);
+  }
+  if (workspace.integrations?.tiktok?.status === 'connected') {
+    sections.push(`<div><h4>TikTok Ads</h4>${tiktok?.ads ? `<p class="sub">Last sync ${esc(tiktok.updated_at)}</p>` +
+      adStatusTable(tiktok.ads.map(ad => ({id:ad.ad_id,name:ad.ad_name,status:ad.operation_status,
+        campaign:(tiktok.campaigns || []).find(c => c.campaign_id === ad.campaign_id)?.campaign_name,
+        delivery:ad.secondary_status})), ad => [ad.delivery || 'UNKNOWN', ad.status]) :
+      '<p class="sub">Ad statuses appear after the next TikTok sync.</p>'}</div>`);
+  }
+  return sections.length ? `<div id="adDeliveryPanel" class="panel panel-pad" style="margin-top:18px">
+    <h3>Individual ad status</h3><p class="sub">Eligibility can differ from the ad’s on/off setting. An eligible ad may not have recent impressions.</p>
+    ${sections.join('<hr>')}</div>` : '';
+}
+
+document.addEventListener('click', async event => {
+  if (!event.target.closest('[data-google-ad-status]') || !tenantReady()) return;
+  const workspace = state.workspace;
+  const previous = googleAdStatusByWorkspace.get(workspace);
+  if (previous?.loading) return;
+  const repaint = () => {
+    const panel = $('adDeliveryPanel');
+    if (state.workspace === workspace && tenantReady() && panel) panel.outerHTML = adDeliveryPanel();
+  };
+  googleAdStatusByWorkspace.set(workspace, {...previous, error:null, loading:true});
+  repaint();
+  try {
+    const data = await req(`/api/workspaces/${encodeURIComponent(workspace.tenant.id)}/integrations/google/ad-status`);
+    googleAdStatusByWorkspace.set(workspace, data);
+  } catch {
+    googleAdStatusByWorkspace.set(workspace, {...previous, error:'Google Ads status could not be refreshed. Try again.'});
+  }
+  repaint();
+});
+
 function analyticsWithAdvice() {
   analyticsV2();
-  $('viewContent').insertAdjacentHTML('beforeend', googleAudiencePanel(state.workspace.google_metrics) + growthAdvicePanel());
+  $('viewContent').insertAdjacentHTML('beforeend', adDeliveryPanel() + googleAudiencePanel(state.workspace.google_metrics) + growthAdvicePanel());
 }
 
 function seoWithAdvice() {
@@ -233,13 +304,49 @@ function seoWithAdvice() {
   $('viewContent').insertAdjacentHTML('beforeend', growthAdvicePanel());
 }
 
-function render(){if(!state.workspace||state.tenantLoading)return;({overview:overviewV2,analytics:analyticsWithAdvice,seo:seoWithAdvice,business:businessProfile,tracking,campaigns,approvals,assistant:assistantV2,accounts:accountsV4,settings,activity}[state.view]||overviewV2)();document.querySelectorAll('select[name="provider"]').forEach(select=>{if(!select.querySelector('option[value="tiktok"]'))select.insertAdjacentHTML('beforeend','<option value="tiktok">TikTok Ads</option>')})}
-async function syncAnalyticsRange(range){if(state.busy)return;try{state.busy=true;state.analyticsRange=range;state.workspace.google_metrics=await req(`/api/workspaces/${encodeURIComponent(state.tenant)}/integrations/google/sync?range=${encodeURIComponent(range)}&force=true`,'POST',{});render();toast(`${state.workspace.google_metrics.period} analytics loaded.`)}catch(e){toast(e.message,true)}finally{state.busy=false}}
+const pendingHeatmaps = new WeakSet();
+function trackingWithHeatmap() {
+  tracking();
+  const workspace = state.workspace;
+  if (workspace.heatmap || !workspace.tracking?.heatmaps_enabled || pendingHeatmaps.has(workspace)) return;
+  pendingHeatmaps.add(workspace);
+  req(`/api/workspaces/${encodeURIComponent(workspace.tenant.id)}/heatmap`).then(report => {
+    if (state.workspace !== workspace || workspace.heatmap) return;
+    workspace.heatmap = report;
+    if (state.view === 'tracking') render();
+  }).catch(() => {
+    if (state.workspace === workspace && state.view === 'tracking') toast('Heatmap could not be loaded.',true);
+  }).finally(() => pendingHeatmaps.delete(workspace));
+}
+
+function render(){if(!state.workspace||state.tenantLoading)return;({overview:overviewV2,analytics:analyticsWithAdvice,seo:seoWithAdvice,business:businessProfile,tracking:trackingWithHeatmap,campaigns,approvals,assistant:assistantV2,accounts:accountsV4,settings,activity}[state.view]||overviewV2)();document.querySelectorAll('select[name="provider"]').forEach(select=>{if(!select.querySelector('option[value="tiktok"]'))select.insertAdjacentHTML('beforeend','<option value="tiktok">TikTok Ads</option>')})}
+async function syncAnalyticsRange(range) {
+  if (state.busy || !tenantReady()) return;
+  const workspace = state.workspace;
+  state.busy = true;
+  toast('Refreshing Google Ads analytics…');
+  const button = document.querySelector('[data-action="google-sync"]');
+  const oldLabel = button?.textContent;
+  if (button) { button.disabled = true; button.textContent = 'Refreshing…'; }
+  try {
+    const result = await req(`/api/workspaces/${encodeURIComponent(workspace.tenant.id)}/integrations/google/sync?range=${encodeURIComponent(range)}&force=true`,'POST',{});
+    if (state.workspace !== workspace || !tenantReady()) return;
+    state.analyticsRange = range;
+    workspace.google_metrics = result;
+    render();
+    toast(`${result.period} analytics loaded.`);
+  } catch (error) {
+    if (state.workspace === workspace) toast(error.message, true);
+  } finally {
+    if (button?.isConnected) { button.disabled = false; button.textContent = oldLabel; }
+    state.busy = false;
+  }
+}
 async function heatmapAction(act,page=''){if(state.busy)return;try{state.busy=true;const base=`/api/workspaces/${encodeURIComponent(state.tenant)}/heatmap`;if(act==='heatmap-clear'){if(!confirm('Delete all heatmap events for this workspace? This cannot be undone.'))return;await req(base,'DELETE',{});await loadTenant(state.tenant);toast('Heatmap data deleted.');return}state.workspace.heatmap=await req(`${base}?page=${encodeURIComponent(page)}`);render()}catch(e){toast(e.message,true)}finally{state.busy=false}}
 async function seedAnalysis(){if(state.busy)return;if(!confirm('Send this workspace’s aggregate campaign and website metrics to Seed for advisory analysis? No live changes will be made.'))return;try{state.busy=true;toast('Seed is analyzing current performance…');const result=await req(`/api/workspaces/${encodeURIComponent(state.tenant)}/agent/performance-analysis`,'POST',{});state.workspace.seed_analysis={analysis:result.analysis,model:result.model,created_at:result.created_at};render();toast(result.cached?'Current Seed analysis loaded.':'New Seed analysis completed.')}catch(e){toast(e.message,true)}finally{state.busy=false}}
 function updateAssetRequirements(){const provider=$('campaignForm').elements.provider.value,text={google:'Google Search uses headlines and descriptions during the publishing step. Optional images must be public HTTPS URLs.',meta:'Meta requires at least one public HTTPS image or video URL. Recommended starting formats: square/vertical images and short vertical video.',tiktok:'TikTok requires at least one public HTTPS video URL. Use a mobile-first vertical video with clear audio, captions and a strong opening.'}[provider];$('assetRequirements').textContent=text}
 async function suggestAudience(){if(state.busy)return;const f=$('campaignForm'),service=f.elements.service.value.trim(),location=f.elements.audience_location.value.trim(),box=$('campaignResearch');if(!service||!location){toast('Add the service and target location before researching.',true);return}const payload={provider:f.elements.provider.value,objective:f.elements.objective.value,service,budget_aed:f.elements.budget_aed.value||'0',audience_location:location,landing_url:f.elements.landing_url.value.trim(),brief:f.elements.brief.value.trim()};try{state.busy=true;box.className='notice info';box.textContent='Researching current platform and business sources…';const x=await req(`/api/workspaces/${encodeURIComponent(state.tenant)}/agent/recommend-campaign`,'POST',payload),r=x.recommendation,e=x.evidence;f.elements.audience_source.value='suggested';f.elements.audience_age_min.value=r.audience_age_min;f.elements.audience_age_max.value=r.audience_age_max;f.elements.audience_gender.value=r.audience_gender;f.elements.audience_interests.value=r.audience_interests.join(', ');f.elements.placements.value=r.placements.join(', ');f.elements.call_to_action.value=r.call_to_action;f.elements.research_payload.value=JSON.stringify({recommendation:r,evidence:e});const list=(title,items)=>items?.length?`<p><b>${esc(title)}:</b> ${items.map(esc).join(' · ')}</p>`:'';box.innerHTML=`<p><b>Research confidence: ${esc(r.confidence)}</b> · ${esc(r.audience_summary)}</p><p class="sub">AI: ${esc(e.ai_provider||'configured provider')} · Research: ${esc(e.research_mode||'source grounded')}</p>${list('Creative angles',r.creative_angles)}${list('Assets to provide',r.asset_requirements)}${list('Missing inputs',r.missing_inputs)}${list('Assumptions',r.assumptions)}${e.sources?.length?`<p><b>Sources:</b> ${e.sources.map(s=>`<a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer">${esc(s.title)}</a>`).join(' · ')}</p>`:''}<p class="sub">Advisory draft only. Review account eligibility and current specifications before publishing.</p>`;toast('Research-backed recommendation added. Review every field.');updateAssetRequirements()}catch(e){box.className='notice warning';box.textContent=e.message;toast(e.message,true)}finally{state.busy=false}}
-async function action(act,id){if(state.busy)return;const tid=encodeURIComponent(state.tenant), base=`/api/workspaces/${tid}`;try{state.busy=true;if(act==='logout'){await req('/api/logout','POST',{});showAuth();return}if(act==='member-remove'){if(!confirm(`Remove ${id} from "${state.workspace?.tenant?.name||'this workspace'}"?\n\nThey lose access to this workspace immediately. Their other workspaces, this workspace's integrations and its history are not affected.`))return;await req(`${base}/members/remove`,'POST',{email:id});await loadTenant(state.tenant);toast(`${id} no longer has access to this workspace.`);return}if(act==='new-campaign'){$('campaignForm').reset();$('campaignResearch').className='notice info hidden';$('campaignResearch').textContent='';$('campaignDialog').showModal();return}if(act==='close-dialog'){$('campaignDialog').close();return}if(act==='close-publish'){$('publishDialog').close();return}if(act==='publish-google'){const c=state.workspace.campaigns.find(x=>x.id===id);if(!c)throw Error('Campaign not found');const f=$('publishForm');f.reset();f.elements.campaign_id.value=c.id;f.elements.daily_budget_aed.value=dailyWithinBudget(c.budget_aed,f.elements.duration_days.value);f.elements.final_url.value=c.landing_url;f.elements.keywords.value=[c.service,`${c.service} Abu Dhabi`,`${c.service} near me`].filter(Boolean).join('\n');f.elements.headlines.value=[c.name.slice(0,30),(c.service||'Be Relax Massage').slice(0,30),'Book Your Massage Today'].join('\n');f.elements.descriptions.value=[(c.copy||'Relax with professional spa treatments and book your appointment today.').slice(0,90),'Professional massage treatments in Abu Dhabi. Book your relaxing visit online.'].join('\n');f.elements.callouts.value='Professional Therapists\nEasy Online Booking\nRelaxing Spa Experience';$('publishDialog').showModal();return}if(act==='go-assistant'||act==='go-campaigns'){state.view=act==='go-assistant'?'assistant':'campaigns';render();return}if(act==='google-connect'){const x=await req(`${base}/integrations/google/start`,'POST',{});window.location.assign(x.authorization_url);return}if(act==='google-sync'){state.workspace.google_metrics=await req(`${base}/integrations/google/sync?range=${encodeURIComponent(state.analyticsRange)}&force=true`,'POST',{});render();toast('Live Google Ads metrics synced.');return}if(act==='google-disconnect'){if(!confirm('Disconnect Google Ads from this workspace?'))return;await req(`${base}/integrations/google/disconnect`,'POST',{});await loadTenant(state.tenant);toast('Google Ads disconnected.');return}if(act==='save-plan'){if(!state.lastAI)return;state.view='campaigns';render();$('campaignForm').reset();for(let k of ['provider','objective','service','budget_aed']){$('campaignForm').elements[k].value=state.lastAI.input[k]}$('campaignForm').elements['name'].value=state.lastAI.input.service+' — campaign';$('campaignForm').elements['brief'].value=state.lastAI.plan.slice(0,6000);$('campaignDialog').showModal();toast('Plan attached. Review ad copy and add an HTTPS booking URL.');return}if(act==='approve'&&!confirm('Approve this campaign plan internally? NO ads will be published.'))return;if(act==='stop'&&!confirm('Stop internal planning and approvals for this spa?'))return;if(act==='archive'&&!confirm('Archive this internal campaign proposal?'))return;let endpoint={submit:'submit',approve:'approve',reject:'reject',archive:'archive'}[act];if(endpoint){await req(`${base}/campaigns/${encodeURIComponent(id)}/${endpoint}`,'POST',{});toast(`Campaign ${endpoint} completed (internal only).`)}else if(act==='stop'||act==='resume'){await req(`${base}/${act==='stop'?'emergency-stop':'resume-automation'}`,'POST',{});toast(act==='stop'?'Emergency stop enabled.':'Supervised planning resumed.')}await loadTenant(state.tenant)}catch(e){toast(e.message,true)}finally{state.busy=false}}
+async function action(act,id){if(state.busy)return;const tid=encodeURIComponent(state.tenant), base=`/api/workspaces/${tid}`;try{state.busy=true;if(act==='logout'){await req('/api/logout','POST',{});showAuth();return}if(act==='member-remove'){if(!confirm(`Remove ${id} from "${state.workspace?.tenant?.name||'this workspace'}"?\n\nThey lose access to this workspace immediately. Their other workspaces, this workspace's integrations and its history are not affected.`))return;await req(`${base}/members/remove`,'POST',{email:id});await loadTenant(state.tenant);toast(`${id} no longer has access to this workspace.`);return}if(act==='new-campaign'){$('campaignForm').reset();$('campaignResearch').className='notice info hidden';$('campaignResearch').textContent='';$('campaignDialog').showModal();return}if(act==='close-dialog'){$('campaignDialog').close();return}if(act==='close-publish'){$('publishDialog').close();return}if(act==='publish-google'){const c=state.workspace.campaigns.find(x=>x.id===id);if(!c)throw Error('Campaign not found');const f=$('publishForm');f.reset();f.elements.campaign_id.value=c.id;f.elements.daily_budget_aed.value=dailyWithinBudget(c.budget_aed,f.elements.duration_days.value);f.elements.final_url.value=c.landing_url;f.elements.keywords.value=[c.service,`${c.service} Abu Dhabi`,`${c.service} near me`].filter(Boolean).join('\n');f.elements.headlines.value=[c.name.slice(0,30),(c.service||'Be Relax Massage').slice(0,30),'Book Your Massage Today'].join('\n');f.elements.descriptions.value=[(c.copy||'Relax with professional spa treatments and book your appointment today.').slice(0,90),'Professional massage treatments in Abu Dhabi. Book your relaxing visit online.'].join('\n');f.elements.callouts.value='Professional Therapists\nEasy Online Booking\nRelaxing Spa Experience';$('publishDialog').showModal();return}if(act==='go-assistant'||act==='go-campaigns'){state.view=act==='go-assistant'?'assistant':'campaigns';render();return}if(act==='google-connect'){const x=await req(`${base}/integrations/google/start`,'POST',{});window.location.assign(x.authorization_url);return}if(act==='google-disconnect'){if(!confirm('Disconnect Google Ads from this workspace?'))return;await req(`${base}/integrations/google/disconnect`,'POST',{});await loadTenant(state.tenant);toast('Google Ads disconnected.');return}if(act==='save-plan'){if(!state.lastAI)return;state.view='campaigns';render();$('campaignForm').reset();for(let k of ['provider','objective','service','budget_aed']){$('campaignForm').elements[k].value=state.lastAI.input[k]}$('campaignForm').elements['name'].value=state.lastAI.input.service+' — campaign';$('campaignForm').elements['brief'].value=state.lastAI.plan.slice(0,6000);$('campaignDialog').showModal();toast('Plan attached. Review ad copy and add an HTTPS booking URL.');return}if(act==='approve'&&!confirm('Approve this campaign plan internally? NO ads will be published.'))return;if(act==='stop'&&!confirm('Stop internal planning and approvals for this spa?'))return;if(act==='archive'&&!confirm('Archive this internal campaign proposal?'))return;let endpoint={submit:'submit',approve:'approve',reject:'reject',archive:'archive'}[act];if(endpoint){await req(`${base}/campaigns/${encodeURIComponent(id)}/${endpoint}`,'POST',{});toast(`Campaign ${endpoint} completed (internal only).`)}else if(act==='stop'||act==='resume'){await req(`${base}/${act==='stop'?'emergency-stop':'resume-automation'}`,'POST',{});toast(act==='stop'?'Emergency stop enabled.':'Supervised planning resumed.')}await loadTenant(state.tenant)}catch(e){toast(e.message,true)}finally{state.busy=false}}
 function metaPublishAction(act,id){if(act==='close-meta-publish'){$('metaPublishDialog').close();return}const c=state.workspace.campaigns.find(x=>x.id===id);if(!c){toast('Campaign not found',true);return}const f=$('metaPublishForm'),spec=c.spec||{};f.reset();f.elements.campaign_id.value=c.id;f.elements.daily_budget_aed.value=dailyWithinBudget(c.budget_aed,f.elements.duration_days.value);f.elements.final_url.value=c.landing_url||'';f.elements.primary_text.value=(c.copy||`Discover ${c.service||'our wellness services'} and book your visit.`).slice(0,2200);f.elements.headline.value=c.name.slice(0,255);f.elements.image_url.value=(spec.image_urls||[])[0]||'';f.elements.call_to_action.value=['BOOK_NOW','LEARN_MORE','CONTACT_US'].includes(spec.call_to_action)?spec.call_to_action:'BOOK_NOW';metaPublishAssetsSummary();$('metaPublishDialog').showModal()}
 async function googleAccountAction(act){if(act==='close-google-account'){$('googleAccountDialog').close();return}if(state.busy)return;try{state.busy=true;const x=await req(`/api/workspaces/${encodeURIComponent(state.tenant)}/integrations/google/accounts`);state.googleAccounts=x.accounts||[];const select=$('googleAccountForm').elements.account;select.innerHTML=state.googleAccounts.map((a,i)=>`<option value="${i}">${esc(a.account_name)} · Customer ${esc(a.customer_id)}${a.login_customer_id?` · Manager ${esc(a.login_customer_id)}`:''}</option>`).join('');if(!state.googleAccounts.length)throw Error('No accessible Google Ads customer accounts were found.');$('googleAccountDialog').showModal()}catch(e){toast(e.message,true)}finally{state.busy=false}}
 async function tiktokAccountAction(act){if(act==='close-tiktok-account'){$('tiktokAccountDialog').close();return}if(state.busy)return;try{state.busy=true;if(act==='tiktok-sync'){state.workspace.tiktok_metrics=await req(`/api/workspaces/${encodeURIComponent(state.tenant)}/integrations/tiktok/sync`,'POST',{});render();toast('TikTok Ads Manager data synced.');return}const x=await req(`/api/workspaces/${encodeURIComponent(state.tenant)}/integrations/tiktok/accounts`);state.tiktokAccounts=x.accounts||[];const select=$('tiktokAccountForm').elements.account;select.innerHTML=state.tiktokAccounts.map((a,i)=>`<option value="${i}">${esc(a.account_name)} · Advertiser ${esc(a.advertiser_id)}</option>`).join('');if(!state.tiktokAccounts.length)throw Error('No TikTok advertiser accounts were granted.');$('tiktokAccountDialog').showModal()}catch(e){toast(e.message,true)}finally{state.busy=false}}
@@ -247,7 +354,7 @@ async function googleAction(act,id){if(state.busy)return;const base=`/api/worksp
 async function providerAction(act){if(state.busy)return;const tenant=state.tenant;if(!tenantReady(tenant)){toast('Wait for the selected workspace to finish loading before connecting an ad account.',true);return}const [provider,operation]=act.split('-'),base=`/api/workspaces/${encodeURIComponent(tenant)}/integrations/${provider}`;try{state.busy=true;if(operation==='connect'){const x=await req(`${base}/start`,'POST',{});window.location.assign(x.authorization_url);return}if(!confirm(provider==='meta'?`Disconnect Meta Ads from "${state.workspace?.tenant?.name||'this workspace'}"?\n\nThis deletes this workspace's stored Meta token and its ad account, Page, Instagram and Pixel choices, and cancels its pending Meta requests. Other workspaces are not affected. Campaigns already live in Meta keep running, so pause them first if needed.`:'Disconnect TikTok Ads from this workspace?'))return;await req(`${base}/disconnect`,'POST',{});if(state.tenant===tenant)await loadTenant(tenant);toast(`${provider==='meta'?'Meta Ads':'TikTok Ads'} disconnected.`)}catch(e){toast(e.message,true)}finally{state.busy=false}}
 async function growthAction(act){if(state.busy)return;const base=`/api/workspaces/${encodeURIComponent(state.tenant)}/integrations/google-growth`;try{state.busy=true;if(act==='growth-connect'){const x=await req(`${base}/start`,'POST',{});window.location.assign(x.authorization_url);return}if(act==='growth-disconnect'){if(!confirm('Disconnect Google Business Profile, Search Console and Analytics from this workspace?'))return;await req(`${base}/disconnect`,'POST',{});await loadTenant(state.tenant);toast('Google growth services disconnected.');return}state.workspace.growth_metrics=await req(`${base}/sync?force=true`,'POST',{});render();toast('Google Business Profile, Search Console and Analytics synced.')}catch(e){toast(e.message,true)}finally{state.busy=false}}
 async function init(){const q=new URLSearchParams(location.search),requestedView=q.get('view'),views=['overview','analytics','seo','business','tracking','campaigns','approvals','assistant','accounts','settings','activity'];if(q.get('tenant'))state.tenant=q.get('tenant');if(views.includes(requestedView))state.view=requestedView;if(q.has('google')||q.has('meta')||q.has('tiktok'))state.view='accounts';if(q.has('google_growth'))state.view='seo';try{await refresh();autoSyncConnectedData();for(const provider of ['google','google_growth','meta','tiktok'])if(q.has(provider)){const result=q.get(provider),name={google:'Google Ads',google_growth:'Google Growth',meta:'Meta Ads',tiktok:'TikTok Ads Manager'}[provider];if(provider==='meta'){const reason=q.get('reason')||'';toast(metaReasons[reason]||(result==='connected'?'Meta Ads connected.':result==='authorized'?'Meta authorized. Choose the ad account, Page, Instagram account and Pixel for this workspace.':'Meta authorization failed.'),result==='error'||reason==='permissions');history.replaceState({},'',location.pathname);break}toast(result==='connected'?`${name} connected successfully.`:result==='authorized'?`${name} authorized. Choose the ${provider==='google'?'Google Ads':'TikTok advertiser'} account for this workspace.`:`${name} authorization failed.`,result==='error');history.replaceState({},'',location.pathname);break}}catch(e){showAuth()}}
-document.addEventListener('click',ev=>{const feedback=ev.target.closest('button,a,[role="button"]');if(feedback){feedback.classList.remove('tap-feedback');void feedback.offsetWidth;feedback.classList.add('tap-feedback');setTimeout(()=>feedback.classList.remove('tap-feedback'),240)}const themeButton=ev.target.closest('[data-theme-toggle]');if(themeButton){applyProductTheme(document.documentElement.dataset.productTheme==='dark'?'light':'dark');return}const button=ev.target.closest('[data-action],[data-view]');if(!button)return;if(button.dataset.view){state.view=button.dataset.view;setMobileMenu(false);render();return}const act=button.dataset.action;if(act==='toggle-mobile-menu'){setMobileMenu(!document.body.classList.contains('mobile-menu-open'));return}if(act==='close-mobile-menu'){setMobileMenu(false);return}if(act==='copy-tracking-code'){navigator.clipboard.writeText($('trackingSnippet')?.textContent||'').then(()=>toast('Installation tag copied.')).catch(()=>toast('Copy the installation tag manually.',true));return}if(act==='suggest-audience')suggestAudience();else if(act==='analytics-range')syncAnalyticsRange(button.dataset.range);else if(act==='seed-analyze')seedAnalysis();else if(act==='heatmap-page'||act==='heatmap-clear')heatmapAction(act,button.dataset.page||'');else if(act.startsWith('growth-'))growthAction(act);else if(act==='google-select-account'||act==='close-google-account')googleAccountAction(act);else if(['tiktok-select-account','tiktok-sync','close-tiktok-account'].includes(act))tiktokAccountAction(act);else if(act==='publish-meta'||act==='close-meta-publish')metaPublishAction(act,button.dataset.id);else if(/^meta-(assets|health|sync|approve|reject|pause|enable|budget|page-posts|choose-post|clear-post)$/.test(act)||act==='close-meta-assets')metaAction(act,button.dataset.id);else if(/^((meta|tiktok)-(connect|disconnect))$/.test(act))providerAction(act);else if(act==='google-conversions-setup'||act==='google-campaign-pause'||act==='google-campaign-enable')googleAction(act,button.dataset.id);else action(act,button.dataset.id)});
+document.addEventListener('click',ev=>{const feedback=ev.target.closest('button,a,[role="button"]');if(feedback){feedback.classList.remove('tap-feedback');void feedback.offsetWidth;feedback.classList.add('tap-feedback');setTimeout(()=>feedback.classList.remove('tap-feedback'),240)}const themeButton=ev.target.closest('[data-theme-toggle]');if(themeButton){applyProductTheme(document.documentElement.dataset.productTheme==='dark'?'light':'dark');return}const button=ev.target.closest('[data-action],[data-view]');if(!button)return;if(button.dataset.view){state.view=button.dataset.view;setMobileMenu(false);render();return}const act=button.dataset.action;if(act==='toggle-mobile-menu'){setMobileMenu(!document.body.classList.contains('mobile-menu-open'));return}if(act==='close-mobile-menu'){setMobileMenu(false);return}if(act==='copy-tracking-code'){navigator.clipboard.writeText($('trackingSnippet')?.textContent||'').then(()=>toast('Installation tag copied.')).catch(()=>toast('Copy the installation tag manually.',true));return}if(act==='suggest-audience')suggestAudience();else if(act==='analytics-range'||act==='google-sync')syncAnalyticsRange(button.dataset.range||state.analyticsRange);else if(act==='seed-analyze')seedAnalysis();else if(act==='heatmap-page'||act==='heatmap-clear')heatmapAction(act,button.dataset.page||'');else if(act.startsWith('growth-'))growthAction(act);else if(act==='google-select-account'||act==='close-google-account')googleAccountAction(act);else if(['tiktok-select-account','tiktok-sync','close-tiktok-account'].includes(act))tiktokAccountAction(act);else if(act==='publish-meta'||act==='close-meta-publish')metaPublishAction(act,button.dataset.id);else if(/^meta-(assets|health|sync|approve|reject|pause|enable|budget|page-posts|choose-post|clear-post)$/.test(act)||act==='close-meta-assets')metaAction(act,button.dataset.id);else if(/^((meta|tiktok)-(connect|disconnect))$/.test(act))providerAction(act);else if(act==='google-conversions-setup'||act==='google-campaign-pause'||act==='google-campaign-enable')googleAction(act,button.dataset.id);else action(act,button.dataset.id)});
 document.addEventListener('keydown',ev=>{
   if(ev.key==='Escape')setMobileMenu(false);
   const point=ev.target.closest?.('.chart-point');
