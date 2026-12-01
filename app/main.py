@@ -22,12 +22,14 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote, urlencode, urlparse
+from uuid import UUID, uuid5
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 try:
@@ -96,6 +98,9 @@ META_WEBHOOK_VERIFY_TOKEN = os.getenv('META_WEBHOOK_VERIFY_TOKEN', '').strip()
 META_MESSENGER_WORKSPACE_ID = os.getenv('META_MESSENGER_WORKSPACE_ID', '').strip()
 META_MESSENGER_PAGE_ID = os.getenv('META_MESSENGER_PAGE_ID', '').strip()
 META_MESSENGER_PAGE_TOKEN = os.getenv('META_MESSENGER_PAGE_TOKEN', '').strip()
+META_MESSENGER_REVIEW_PASSWORD = os.getenv('META_MESSENGER_REVIEW_PASSWORD', '')
+META_MESSENGER_REVIEW_CODE = os.getenv('META_MESSENGER_REVIEW_CODE', '').strip()
+META_MESSENGER_REVIEW_EXPIRES_AT = os.getenv('META_MESSENGER_REVIEW_EXPIRES_AT', '').strip()
 SUPER_ADMIN_EMAILS = {email.strip().lower() for email in
                       os.getenv('SUPER_ADMIN_EMAILS', os.getenv('ADMIN_EMAIL', '')).split(',') if email.strip()}
 REGISTRATION_INBOX = os.getenv('REGISTRATION_INBOX', 'info@ads-wise.com').strip()
@@ -2144,7 +2149,7 @@ async def headers(request: Request, call_next):
     response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self' https://www.googletagmanager.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://www.google-analytics.com https://*.fbcdn.net https://*.fbsbx.com; connect-src 'self' https://www.google-analytics.com https://analytics.google.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
     if COOKIE_SECURE:
         response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
-    response.headers['Cache-Control'] = 'no-store' if request.url.path.startswith('/api/') else 'no-cache'
+    response.headers['Cache-Control'] = 'no-store' if request.url.path.startswith(('/api/', '/review/')) else 'no-cache'
     return response
 
 
@@ -4095,6 +4100,10 @@ class MetaMessengerReply(BaseModel):
 @app.post('/api/workspaces/{tenant_id}/integrations/meta/messenger/{contact_id}/reply')
 def meta_messenger_reply(tenant_id: str, contact_id: str, body: MetaMessengerReply, user=Depends(tenant_editor)):
     page_id = meta_messenger_access(tenant_id, user)
+    return meta_messenger_send(tenant_id, page_id, contact_id, body)
+
+
+def meta_messenger_send(tenant_id: str, page_id: str, contact_id: str, body: MetaMessengerReply) -> dict:
     reply = body.text.strip()
     if not reply or '\0' in reply:
         raise HTTPException(422, 'Enter a reply')
@@ -4143,6 +4152,88 @@ def meta_messenger_reply(tenant_id: str, contact_id: str, body: MetaMessengerRep
             WHERE tenant_id=? AND page_id=? AND id=?''',
             (remote_id, status, tenant_id, page_id, body.request_id))
     return {'status': status}
+
+
+
+META_MESSENGER_REVIEW_AUTH = HTTPBasic(realm='Adswise Messenger review', auto_error=False)
+META_MESSENGER_REVIEW_NAMESPACE = UUID('a9731465-bb1a-4630-b975-b35ea60a53bc')
+
+
+def meta_messenger_review_access(
+    credentials: HTTPBasicCredentials | None = Depends(META_MESSENGER_REVIEW_AUTH),
+) -> tuple[str, str, str]:
+    tenant_id = META_MESSENGER_WORKSPACE_ID
+    try:
+        expiry = datetime.fromisoformat(META_MESSENGER_REVIEW_EXPIRES_AT)
+    except ValueError:
+        raise HTTPException(404, 'Review access is unavailable') from None
+    if (not meta_messenger_enabled(tenant_id) or len(META_MESSENGER_REVIEW_PASSWORD) < 24
+            or not re.fullmatch(r'[a-f0-9]{24,64}', META_MESSENGER_REVIEW_CODE)
+            or expiry.tzinfo is None or expiry <= datetime.now(timezone.utc)):
+        raise HTTPException(404, 'Review access is unavailable')
+    if not credentials:
+        raise HTTPException(401, 'Review credentials required',
+                            headers={'WWW-Authenticate': 'Basic realm="Adswise Messenger review"'})
+    username_ok = hmac.compare_digest(credentials.username.encode(), b'meta-messenger-review')
+    password_ok = hmac.compare_digest(credentials.password.encode(), META_MESSENGER_REVIEW_PASSWORD.encode())
+    if not (username_ok and password_ok):
+        raise HTTPException(401, 'Invalid review credentials',
+                            headers={'WWW-Authenticate': 'Basic realm="Adswise Messenger review"'})
+    with connect() as db:
+        if tenant_access(db, tenant_id)['tenant_paused']:
+            raise HTTPException(423, 'This workspace is paused')
+    return tenant_id, META_MESSENGER_PAGE_ID, f'Adswise Meta review {META_MESSENGER_REVIEW_CODE}'
+
+
+@app.get('/review/messenger')
+def meta_messenger_review_page(review=Depends(meta_messenger_review_access)):
+    return FileResponse(ROOT / 'static' / 'messenger-review.html', headers={'X-Robots-Tag': 'noindex'})
+
+
+@app.get('/assets/messenger-review.js')
+def meta_messenger_review_script():
+    return FileResponse(ROOT / 'static' / 'messenger-review.js', media_type='text/javascript')
+
+
+def meta_messenger_review_request_id(incoming_id: str) -> str:
+    return str(uuid5(META_MESSENGER_REVIEW_NAMESPACE, incoming_id))
+
+
+@app.get('/review/messenger/messages')
+def meta_messenger_review_messages(review=Depends(meta_messenger_review_access)):
+    tenant_id, page_id, challenge = review
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(timespec='milliseconds')
+    with connect() as db:
+        messages = qrows(db, '''SELECT id,body,occurred_at FROM meta_messenger_messages
+            WHERE tenant_id=? AND page_id=? AND direction='incoming' AND body=? AND occurred_at>?
+            ORDER BY occurred_at DESC,id DESC LIMIT 10''', (tenant_id, page_id, challenge, cutoff))
+        for message in messages:
+            message['reply'] = qrow(db, '''SELECT body,status FROM meta_messenger_messages
+                WHERE tenant_id=? AND page_id=? AND direction='outgoing' AND id=?''',
+                (tenant_id, page_id, meta_messenger_review_request_id(message['id'])))
+    return {'page_id': page_id, 'challenge': challenge, 'messages': messages}
+
+
+class MetaMessengerReviewReply(BaseModel):
+    message_id: str = Field(pattern=r'^[0-9a-f]{32}$')
+    text: str = Field(min_length=1, max_length=500)
+
+
+@app.post('/review/messenger/reply')
+def meta_messenger_review_reply(body: MetaMessengerReviewReply, request: Request,
+                                review=Depends(meta_messenger_review_access)):
+    validate_origin(request)
+    if request.headers.get('X-Adswise-Review') != '1':
+        raise HTTPException(403, 'Review request could not be verified')
+    tenant_id, page_id, challenge = review
+    with connect() as db:
+        incoming = qrow(db, '''SELECT contact_id,occurred_at FROM meta_messenger_messages
+            WHERE tenant_id=? AND page_id=? AND direction='incoming' AND id=? AND body=?''',
+            (tenant_id, page_id, body.message_id, challenge))
+    if not incoming or not meta_messenger_reply_window(incoming):
+        raise HTTPException(404, 'Active test message not found')
+    reply = MetaMessengerReply(request_id=meta_messenger_review_request_id(body.message_id), text=body.text)
+    return meta_messenger_send(tenant_id, page_id, incoming['contact_id'], reply)
 
 
 @app.get('/api/workspaces/{tenant_id}/integrations/meta/comments')

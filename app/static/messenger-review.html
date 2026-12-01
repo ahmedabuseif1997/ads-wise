@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Adswise | Messenger review</title>
+  <style>
+    body { font: 16px/1.5 system-ui, sans-serif; margin: 0; background: #f4f6fc; color: #17203b; }
+    main { max-width: 680px; padding: 24px; margin: 28px auto; background: white; border: 1px solid #d6ddef; border-radius: 16px; }
+    h1 { margin-top: 0; }
+    button { padding: 9px 14px; cursor: pointer; color: #fff; background: #323c93; border: 0; border-radius: 6px; }
+    button:disabled { opacity: .6; }
+    textarea { display: block; box-sizing: border-box; width: 100%; padding: 8px; margin: 6px 0; font: inherit; }
+    #challenge { display: block; background: #eef2ff; padding: 10px; overflow-wrap: anywhere; }
+    article { border-top: 1px solid #d6ddef; padding: 12px 0; }
+  </style>
+  <script src="/assets/messenger-review.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>Adswise Messenger review</h1>
+    <p>Using the Facebook tester account, send the exact text below to the <a id="page" target="_blank" rel="noopener noreferrer">test Page in Messenger</a>.</p>
+    <code id="challenge"></code>
+    <p>Refresh the inbox when the message has been sent. Then reply from Adswise and confirm delivery in Messenger.</p>
+    <button type="button" id="refresh">Refresh inbox</button>
+    <p id="status" role="status"></p>
+    <section id="messages" aria-label="Test messages"></section>
+  </main>
+</body>
+</html>
