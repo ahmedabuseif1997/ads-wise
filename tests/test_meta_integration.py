@@ -1399,3 +1399,69 @@ def test_missing_pixel_message_explains_how_to_fix_it(client, fake):
     traffic = pending_campaign(client, tid, hdr, objective='traffic')
     allowed = request_change(client, tid, hdr, {'action': 'publish', 'campaign_id': traffic, 'publish': launch()})
     assert allowed['status'] == 'awaiting_owner'
+
+
+def test_messenger_webhook_and_reply_are_scoped_and_idempotent(client, monkeypatch):
+    from uuid import uuid4
+
+    tenant, csrf = session(client)
+    page, contact = '1401569339703445', '123456789'
+    monkeypatch.setattr(main, 'META_APP_SECRET', 'messenger-test-secret')
+    monkeypatch.setattr(main, 'META_WEBHOOK_VERIFY_TOKEN', 'messenger-verify-test')
+    monkeypatch.setattr(main, 'META_MESSENGER_WORKSPACE_ID', tenant)
+    monkeypatch.setattr(main, 'META_MESSENGER_PAGE_ID', page)
+    monkeypatch.setattr(main, 'META_MESSENGER_PAGE_TOKEN', 'test-page-token')
+
+    def event(mid, text, **extra):
+        return {'sender': {'id': contact}, 'recipient': {'id': page},
+                'message': {'mid': mid, 'text': text, **extra}, 'timestamp': int(time.time() * 1000)}
+
+    raw = json.dumps({'object': 'page', 'entry': [
+        {'id': '9999999', 'messaging': [event('wrong-page', 'Wrong Page')]},
+        {'id': page, 'messaging': [
+            event('in-1', 'Opening hours?'), event('echo-1', 'From the Page', is_echo=True)
+        ]},
+    ]}).encode()
+    webhook = '/api/integrations/meta/webhook'
+    assert client.post(webhook, content=raw).status_code == 401
+    signature = 'sha256=' + main.hmac.new(b'messenger-test-secret', raw, main.hashlib.sha256).hexdigest()
+    headers = {'X-Hub-Signature-256': signature}
+    assert client.post(webhook, content=raw, headers=headers).json()['accepted'] == 1
+    assert client.post(webhook, content=raw, headers=headers).json()['accepted'] == 0
+
+    base = f'/api/workspaces/{tenant}/integrations/meta/messenger'
+    conversations = client.get(base).json()['conversations']
+    assert [(item['contact_id'], item['preview']) for item in conversations] == [(contact, 'Opening hours?')]
+    thread = f'{base}/{contact}'
+    assert client.get(thread).json()['can_reply'] is True
+    assert client.get(f'{base}/123').status_code == 404
+
+    calls = []
+
+    def graph(method, path, token, params, **kwargs):
+        calls.append((method, path, token, params))
+        return {'message_id': 'out-1'}
+
+    monkeypatch.setattr(main, 'meta_graph', graph)
+    reply = {'text': 'We open at 10 AM.', 'request_id': str(uuid4())}
+    assert client.post(f'{thread}/reply', json=reply).status_code == 403
+    assert client.post(f'{thread}/reply', json=reply, headers=csrf).json() == {'status': 'sent'}
+    assert client.post(f'{thread}/reply', json=reply, headers=csrf).json() == {'status': 'sent'}
+    assert len(calls) == 1
+    method, path, token, params = calls[0]
+    assert (method, path, token) == ('POST', f'{page}/messages', 'test-page-token')
+    assert params['messaging_type'] == 'RESPONSE'
+    assert json.loads(params['recipient']) == {'id': contact}
+    assert [(m['direction'], m['body']) for m in client.get(thread).json()['messages']] == [
+        ('incoming', 'Opening hours?'), ('outgoing', 'We open at 10 AM.')]
+
+    with main.connect() as db:
+        db.execute("UPDATE meta_messenger_messages SET occurred_at=? WHERE direction='incoming'",
+                   ((datetime.now(timezone.utc) - timedelta(hours=25)).isoformat(),))
+    assert client.get(thread).json()['can_reply'] is False
+    assert client.post(f'{thread}/reply', json={**reply, 'request_id': str(uuid4())}, headers=csrf).status_code == 409
+
+    other = 'another-workspace'
+    with main.connect() as db:
+        db.execute('INSERT INTO tenants VALUES(?,?,?)', (other, 'Other workspace', main.utcnow()))
+    assert client.get(base.replace(tenant, other)).status_code == 404

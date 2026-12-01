@@ -93,6 +93,9 @@ META_MAX_READ_RETRIES = max(0, min(3, int(os.getenv('META_MAX_READ_RETRIES', '2'
 META_CIRCUIT_FAILURE_PERCENT = max(10, min(100, int(os.getenv('META_CIRCUIT_FAILURE_PERCENT', '40'))))
 META_CIRCUIT_MIN_SAMPLES = max(3, int(os.getenv('META_CIRCUIT_MIN_SAMPLES', '5')))
 META_WEBHOOK_VERIFY_TOKEN = os.getenv('META_WEBHOOK_VERIFY_TOKEN', '').strip()
+META_MESSENGER_WORKSPACE_ID = os.getenv('META_MESSENGER_WORKSPACE_ID', '').strip()
+META_MESSENGER_PAGE_ID = os.getenv('META_MESSENGER_PAGE_ID', '').strip()
+META_MESSENGER_PAGE_TOKEN = os.getenv('META_MESSENGER_PAGE_TOKEN', '').strip()
 SUPER_ADMIN_EMAILS = {email.strip().lower() for email in
                       os.getenv('SUPER_ADMIN_EMAILS', os.getenv('ADMIN_EMAIL', '')).split(',') if email.strip()}
 REGISTRATION_INBOX = os.getenv('REGISTRATION_INBOX', 'info@ads-wise.com').strip()
@@ -368,6 +371,16 @@ def init_db():
           FOREIGN KEY(event_id) REFERENCES meta_webhook_events(id));
         CREATE UNIQUE INDEX IF NOT EXISTS meta_comment_reply_once
           ON meta_comment_actions(tenant_id,comment_id) WHERE remote_reply_id <> '';
+        CREATE TABLE IF NOT EXISTS meta_messenger_messages(
+          id TEXT NOT NULL, tenant_id TEXT NOT NULL, page_id TEXT NOT NULL, contact_id TEXT NOT NULL,
+          remote_id TEXT NOT NULL DEFAULT '', direction TEXT NOT NULL, body TEXT NOT NULL,
+          status TEXT NOT NULL, occurred_at TEXT NOT NULL,
+          PRIMARY KEY(tenant_id,page_id,id),
+          FOREIGN KEY(tenant_id) REFERENCES tenants(id) ON DELETE CASCADE);
+        CREATE UNIQUE INDEX IF NOT EXISTS meta_messenger_remote_message
+          ON meta_messenger_messages(tenant_id,page_id,direction,remote_id) WHERE remote_id <> '';
+        CREATE INDEX IF NOT EXISTS meta_messenger_thread_time
+          ON meta_messenger_messages(tenant_id,page_id,contact_id,occurred_at DESC);
         CREATE TABLE IF NOT EXISTS meta_comment_settings(
           tenant_id TEXT PRIMARY KEY, ingestion_enabled INTEGER NOT NULL DEFAULT 1,
           automatic_replies_enabled INTEGER NOT NULL DEFAULT 0,
@@ -2979,6 +2992,7 @@ def workspace(tenant_id: str, include_heatmap: bool = True, user=Depends(tenant_
             'seed_analysis':{**latest_analysis, 'analysis':json.loads(latest_analysis['analysis'])}
                             if latest_analysis else None,
             'meta':meta_workspace_summary(tenant_id, meta_connection_row, meta_snapshot),
+            'messenger_enabled':user['role'] in ('owner', 'manager') and meta_messenger_enabled(tenant_id),
             'live_metrics_available':bool(google_snapshot or meta_snapshot or tiktok_snapshot),
             'current_role':user['role'], 'members':members}
 
@@ -3953,6 +3967,11 @@ async def meta_webhook_receive(request: Request):
         if not isinstance(entry, dict):
             continue
         object_id = str(entry.get('id') or '')
+        messages = entry.get('messaging')
+        if object_type == 'page' and isinstance(messages, list):
+            accepted += meta_messenger_ingest(object_id, messages)
+            if 'changes' not in entry:
+                continue
         tenant_id = meta_webhook_tenant(object_id)
         if not tenant_id:
             ignored += 1
@@ -3978,6 +3997,152 @@ async def meta_webhook_receive(request: Request):
             meta_process_comment_event(event_id, tenant_id, comment)
             accepted += 1
     return {'ok': True, 'accepted': accepted, 'duplicates': duplicates, 'ignored': ignored}
+
+
+def meta_messenger_enabled(tenant_id: str) -> bool:
+    return bool(tenant_id and tenant_id == META_MESSENGER_WORKSPACE_ID and META_APP_SECRET
+                and META_WEBHOOK_VERIFY_TOKEN and META_MESSENGER_PAGE_TOKEN
+                and re.fullmatch(r'\d{1,30}', META_MESSENGER_PAGE_ID))
+
+
+def meta_messenger_access(tenant_id: str, user: dict) -> str:
+    if not meta_messenger_enabled(tenant_id):
+        raise HTTPException(404, 'Messenger is unavailable in this workspace')
+    if user['role'] not in ('owner', 'manager'):
+        raise HTTPException(403, 'Manager or owner access required')
+    with connect() as db:
+        if tenant_access(db, tenant_id)['tenant_paused']:
+            raise HTTPException(423, 'This workspace is paused')
+    return META_MESSENGER_PAGE_ID
+
+
+def meta_messenger_ingest(page_id: str, events: list) -> int:
+    tenant_id = META_MESSENGER_WORKSPACE_ID
+    if page_id != META_MESSENGER_PAGE_ID or not meta_messenger_enabled(tenant_id):
+        return 0
+    accepted = 0
+    with connect() as db:
+        if not qrow(db, 'SELECT id FROM tenants WHERE id=?', (tenant_id,)):
+            return 0
+        if tenant_access(db, tenant_id)['tenant_paused']:
+            return 0
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            message, sender, recipient = (event.get(key) for key in ('message', 'sender', 'recipient'))
+            if not all(isinstance(part, dict) for part in (message, sender, recipient)):
+                continue
+            contact_id, message_id = str(sender.get('id', '')), message.get('mid')
+            timestamp = event.get('timestamp')
+            if (message.get('is_echo') or contact_id == page_id or str(recipient.get('id', '')) != page_id
+                    or not re.fullmatch(r'\d{1,30}', contact_id) or not isinstance(message_id, str)
+                    or not 1 <= len(message_id) <= 512 or '\0' in message_id
+                    or type(timestamp) is not int or not 0 < timestamp <= int(time.time() * 1000) + 300000):
+                continue
+            body = message.get('text')
+            if not isinstance(body, str) or not body.strip():
+                if not message.get('attachments'):
+                    continue
+                body = '[Attachment]'
+            occurred_at = datetime.fromtimestamp(timestamp / 1000, timezone.utc).isoformat(timespec='milliseconds')
+            result = db.execute('''INSERT INTO meta_messenger_messages
+                (id,tenant_id,page_id,contact_id,remote_id,direction,body,status,occurred_at)
+                VALUES(?,?,?,?,?,'incoming',?,'received',?)
+                ON CONFLICT (tenant_id,page_id,direction,remote_id) WHERE remote_id <> '' DO NOTHING''',
+                (secrets.token_hex(16), tenant_id, page_id, contact_id, message_id,
+                 body.replace('\0', '')[:10000], occurred_at))
+            accepted += result.rowcount
+    return accepted
+
+
+@app.get('/api/workspaces/{tenant_id}/integrations/meta/messenger')
+def meta_messenger_inbox(tenant_id: str, user=Depends(tenant_member)):
+    page_id = meta_messenger_access(tenant_id, user)
+    with connect() as db:
+        conversations = qrows(db, '''SELECT contact_id,body AS preview,occurred_at FROM (
+                SELECT contact_id,body,occurred_at,id,
+                    ROW_NUMBER() OVER(PARTITION BY contact_id ORDER BY occurred_at DESC,id DESC) AS position
+                FROM meta_messenger_messages WHERE tenant_id=? AND page_id=? AND direction='incoming'
+            ) AS latest WHERE position=1 ORDER BY occurred_at DESC,id DESC LIMIT 100''', (tenant_id, page_id))
+    return {'conversations': conversations}
+
+
+def meta_messenger_reply_window(last_incoming: dict | None) -> bool:
+    return bool(last_incoming and datetime.fromisoformat(last_incoming['occurred_at']) >
+                datetime.now(timezone.utc) - timedelta(hours=24))
+
+
+@app.get('/api/workspaces/{tenant_id}/integrations/meta/messenger/{contact_id}')
+def meta_messenger_thread(tenant_id: str, contact_id: str, user=Depends(tenant_member)):
+    page_id = meta_messenger_access(tenant_id, user)
+    with connect() as db:
+        rows = qrows(db, '''SELECT id,direction,body,status,occurred_at FROM meta_messenger_messages
+            WHERE tenant_id=? AND page_id=? AND contact_id=?
+            ORDER BY occurred_at DESC,id DESC LIMIT 100''', (tenant_id, page_id, contact_id))
+        incoming = qrow(db, '''SELECT occurred_at FROM meta_messenger_messages
+            WHERE tenant_id=? AND page_id=? AND contact_id=? AND direction='incoming'
+            ORDER BY occurred_at DESC LIMIT 1''', (tenant_id, page_id, contact_id))
+    if not incoming:
+        raise HTTPException(404, 'Conversation not found')
+    return {'messages': rows[::-1], 'can_reply': meta_messenger_reply_window(incoming)}
+
+
+class MetaMessengerReply(BaseModel):
+    request_id: str = Field(pattern=r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
+    text: str = Field(min_length=1, max_length=2000)
+
+
+@app.post('/api/workspaces/{tenant_id}/integrations/meta/messenger/{contact_id}/reply')
+def meta_messenger_reply(tenant_id: str, contact_id: str, body: MetaMessengerReply, user=Depends(tenant_editor)):
+    page_id = meta_messenger_access(tenant_id, user)
+    reply = body.text.strip()
+    if not reply or '\0' in reply:
+        raise HTTPException(422, 'Enter a reply')
+    with connect() as db:
+        incoming = qrow(db, '''SELECT occurred_at FROM meta_messenger_messages
+            WHERE tenant_id=? AND page_id=? AND contact_id=? AND direction='incoming'
+            ORDER BY occurred_at DESC LIMIT 1''', (tenant_id, page_id, contact_id))
+        if not incoming:
+            raise HTTPException(404, 'Conversation not found')
+        existing = qrow(db, '''SELECT contact_id,body,status FROM meta_messenger_messages
+            WHERE tenant_id=? AND page_id=? AND id=?''', (tenant_id, page_id, body.request_id))
+        if not existing:
+            if not meta_messenger_reply_window(incoming):
+                raise HTTPException(409, 'The 24-hour reply window has closed')
+            meta_guard(tenant_id)
+            reserved = db.execute('''INSERT INTO meta_messenger_messages
+                (id,tenant_id,page_id,contact_id,direction,body,status,occurred_at)
+                VALUES(?,?,?,?,'outgoing',?,'sending',?)
+                ON CONFLICT (tenant_id,page_id,id) DO NOTHING''',
+                (body.request_id, tenant_id, page_id, contact_id, reply,
+                 datetime.now(timezone.utc).isoformat(timespec='milliseconds'))).rowcount
+            if not reserved:
+                existing = qrow(db, '''SELECT contact_id,body,status FROM meta_messenger_messages
+                    WHERE tenant_id=? AND page_id=? AND id=?''', (tenant_id, page_id, body.request_id))
+        if existing:
+            if existing['contact_id'] != contact_id or existing['body'] != reply:
+                raise HTTPException(409, 'This reply request ID was already used')
+            return {'status': existing['status']}
+
+    remote_id = ''
+    status = 'unknown'
+    try:
+        data = meta_graph('POST', f'{page_id}/messages', META_MESSENGER_PAGE_TOKEN, {
+            'recipient': json.dumps({'id': contact_id}),
+            'messaging_type': 'RESPONSE',
+            'message': json.dumps({'text': reply}),
+        }, timeout=15)
+        value = data.get('message_id')
+        if isinstance(value, str) and 1 <= len(value) <= 512 and '\0' not in value:
+            remote_id, status = value, 'sent'
+    except MetaAPIError as exc:
+        if exc.kind not in ('network', 'temporary'):
+            status = 'failed'
+    with connect() as db:
+        db.execute('''UPDATE meta_messenger_messages SET remote_id=?,status=?
+            WHERE tenant_id=? AND page_id=? AND id=?''',
+            (remote_id, status, tenant_id, page_id, body.request_id))
+    return {'status': status}
 
 
 @app.get('/api/workspaces/{tenant_id}/integrations/meta/comments')

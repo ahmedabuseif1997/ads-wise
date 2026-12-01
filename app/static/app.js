@@ -395,7 +395,129 @@ function metaRequestToast(x){if(x.status==='awaiting_owner'){toast(x.duplicate?'
 function metaMetricsPanel(){const m=state.workspace.meta?.metrics,owner=metaIsOwner(),canRequest=metaCanRequest();if(!m)return `<div class="panel panel-pad" style="margin-top:20px"><h3>Live Meta Ads performance</h3><p class="sub">No Meta metrics synced yet for this workspace’s ad account.</p>${owner?btn('↻ Sync Meta','meta-sync','primary'):''}</div>`;const t=m.totals||{},cur=m.currency||'AED',amount=v=>`${esc(cur)} ${Number(v||0).toLocaleString('en-AE',{minimumFractionDigits:2,maximumFractionDigits:2})}`;return `<div class="panel" style="margin-top:20px"><div class="panel-heading"><h3>Live Meta Ads performance <span class="muted">${esc(m.period)} · ${esc(m.start_date)} → ${esc(m.end_date)}</span></h3>${owner?btn('↻ Sync Meta','meta-sync','secondary mini'):''}</div><div class="grid kpis" style="padding:0 18px 18px"><div class="card"><span class="title">Spend</span><div class="value">${amount(t.spend)}</div></div><div class="card"><span class="title">Impressions</span><div class="value">${Number(t.impressions||0).toLocaleString()}</div></div><div class="card"><span class="title">Clicks</span><div class="value">${Number(t.clicks||0).toLocaleString()}</div><span class="tiny">${esc(t.ctr_percent||0)}% CTR</span></div><div class="card"><span class="title">Conversions</span><div class="value">${Number(t.conversions||0).toLocaleString()}</div><span class="tiny">Lead, schedule, contact, purchase and registration events</span></div></div><div class="table-wrap"><table class="table"><thead><tr><th>Campaign</th><th>Status</th><th>Spend</th><th>Impr.</th><th>Clicks</th><th>Conv.</th><th>Live changes</th></tr></thead><tbody>${(m.campaigns||[]).map(x=>{const live=x.status==='ACTIVE';return `<tr><td><strong>${esc(x.name)}</strong><small>${esc(x.id)}${x.managed_by_adswise?' · launched by Adswise':''}</small></td><td>${esc(x.effective_status||x.status)}</td><td>${amount(x.spend)}</td><td>${Number(x.impressions||0).toLocaleString()}</td><td>${Number(x.clicks||0).toLocaleString()}</td><td>${esc(x.conversions)}</td><td><div class="line-actions">${canRequest?(live?btn('Request pause','meta-pause','ghost mini',`data-id="${esc(x.id)}"`):x.managed_by_adswise?btn('Request enable','meta-enable','secondary mini',`data-id="${esc(x.id)}"`):'')+(x.managed_by_adswise?btn('Request budget','meta-budget','secondary mini',`data-id="${esc(x.id)}"`):''):''}</div></td></tr>`}).join('')||'<tr><td colspan="7">No campaigns in this ad account for the period.</td></tr>'}</tbody></table></div><p class="sub" style="padding:0 18px 18px">Synced ${esc(metaTime(m.synced_at))} from ad account ${esc(m.ad_account_id)}. Requests go through Seed validation and owner approval before anything changes on Meta.</p></div>`}
 function metaPanel(){const d=state.workspace,m=d.meta||{},c=d.integrations?.meta||{status:'not_connected'},h=state.metaHealth?.tenant===state.tenant?state.metaHealth:null,a=m.assets||{},owner=metaIsOwner();if(c.status==='not_connected')return '';const asset=(label,name,id)=>`<div class="check"><span class="check-icon">${id?'✓':'○'}</span><div><b>${label}</b><small>${id?`${esc(name||id)} · ${esc(id)}`:'Not selected'}</small></div></div>`;const health=h?`<div class="checklist">${[['Overall',metaHealthText[h.overall]||h.overall,h.overall==='healthy'],['Token',h.token.never_expires?'Does not expire':h.token.days_left!=null?`${h.token.days_left} days left`:'Not verified yet',h.token.never_expires||(h.token.days_left!=null&&h.token.days_left>7)],['Permissions',h.permissions.missing_required.length?`Missing: ${h.permissions.missing_required.join(', ')}`:(h.permissions.granted.length?'All required permissions granted':'Not verified yet'),!h.permissions.missing_required.length&&h.permissions.granted.length>0],['Graph API',h.graph_version,true],['Last sync',h.last_sync_at?metaTime(h.last_sync_at):'Not synced yet',!!h.last_sync_at]].map(([k,v,ok])=>`<div class="check"><span class="check-icon">${ok?'✓':'!'}</span><div><b>${esc(k)}</b><small>${esc(v)}</small></div></div>`).join('')}${Object.entries(h.assets||{}).filter(([,x])=>x.id&&x.available===false).map(([k,x])=>`<div class="check"><span class="check-icon">✕</span><div><b>${esc(k.replace('_',' '))} unavailable</b><small>${esc(x.detail)}</small></div></div>`).join('')}</div>${h.cooldown_until?`<div class="notice warning">Meta asked Adswise to slow down. Meta calls for this workspace are paused until ${esc(metaTime(h.cooldown_until))}; Adswise does not retry before then.</div>`:''}${h.last_error?.message?`<div class="notice warning">Last Meta error (${esc(metaTime(h.last_error.at))}): ${esc(h.last_error.message)}</div>`:''}`:'<p class="sub">Loading connection health…</p>';return `<div class="grid settings-grid" style="margin-top:20px"><div class="panel panel-pad"><h3>Meta assets for this workspace</h3><p class="sub">Only assets the Meta user connected to this workspace can access are offered, and each asset can belong to one workspace only.</p><div class="checklist">${asset('Ad account',c.account_name,c.customer_id)}${asset('Facebook Page',a.page_name,a.page_id)}${asset('Instagram account',a.instagram_username?'@'+a.instagram_username:'',a.instagram_account_id)}${asset('Meta Pixel',a.pixel_name,a.pixel_id)}</div>${owner&&c.status!=='reauth_required'?`<div class="line-actions" style="margin-top:12px">${btn('Choose Meta assets','meta-assets','primary')}</div>`:''}</div><div class="panel panel-pad"><div class="panel-heading"><h3>Connection &amp; API health</h3>${btn('Check with Meta','meta-health','secondary mini')}</div>${health}</div></div>${c.status==='connected'?metaMetricsPanel():''}`}
 async function loadMetaHealth(live){const tenant=state.tenant;try{const h=await req(`${metaBase()}/health${live?'?live=true':''}`);if(state.tenant===tenant){state.metaHealth={...h,tenant};if(state.view==='accounts')render()}}catch(e){if(live)toast(e.message,true)}}
-function accountsV4(){accountsV3();const d=state.workspace,c=d.integrations?.meta||{status:'not_connected'},panel=$('viewContent').querySelector('.panel'),heading=[...panel.querySelectorAll('h4')].find(x=>x.textContent==='Meta Ads'),row=heading?.closest('.provider');if(row){heading.nextElementSibling.textContent=c.status==='connected'?`${c.account_name||'Meta Ads'} · ${c.customer_id}`:c.status==='authorized'?'Meta authorized. Choose the ad account, Page, Instagram account and Pixel for this workspace.':c.status==='reauth_required'?'Meta authorization expired or was revoked. Reconnect to continue.':'Connect Facebook and Instagram advertising through official Meta authorization.';const b=row.querySelector('.badge');b.textContent={connected:'Connected',authorized:'Assets required',reauth_required:'Reconnect required'}[c.status]||'Not connected';b.className=`badge ${c.status==='connected'?'approved':c.status==='not_connected'?'':'pending'}`;const actions=row.nextElementSibling;if(actions?.classList.contains('line-actions'))actions.innerHTML=`${btn(c.status==='not_connected'?'Connect Meta Ads':'Reconnect Meta Ads','meta-connect','primary')}${(c.status==='authorized'||c.status==='connected')&&metaIsOwner()?btn('Choose Meta assets','meta-assets','secondary'):''}${c.status!=='not_connected'?btn('Disconnect','meta-disconnect','danger','style="margin-left:auto"'):''}`}$('viewContent').insertAdjacentHTML('beforeend',metaPanel());if(c.status!=='not_connected'&&state.metaHealth?.tenant!==state.tenant&&!state.metaHealthLoading){state.metaHealthLoading=true;loadMetaHealth(false).finally(()=>{state.metaHealthLoading=false})}}
+function renderMessengerPanel() {
+  if (!state.workspace.messenger_enabled) return;
+  const tenant = state.tenant;
+  const base = `/api/workspaces/${encodeURIComponent(tenant)}/integrations/meta/messenger`;
+  const panel = document.createElement('section');
+  panel.className = 'panel panel-pad';
+  panel.style.marginTop = '20px';
+  panel.innerHTML = `
+    <h3>Messenger inbox</h3>
+    <div class="line-actions">
+      <button type="button" class="secondary">Refresh inbox</button>
+    </div>
+    <p class="sub" role="status"></p>
+    <label hidden>Conversation <select></select></label>
+    <div data-messenger-thread></div>`;
+  $('viewContent').append(panel);
+
+  const refreshButton = panel.querySelector('button');
+  const status = panel.querySelector('[role="status"]');
+  const select = panel.querySelector('select');
+  const thread = panel.querySelector('[data-messenger-thread]');
+  const active = () => panel.isConnected && tenantReady(tenant) && state.view === 'accounts';
+  let loadVersion = 0;
+  let sending = false;
+
+  async function loadThread() {
+    const contact = select.value;
+    const version = ++loadVersion;
+    thread.replaceChildren();
+    if (!contact) return;
+    status.textContent = 'Loading conversation…';
+    try {
+      const data = await req(`${base}/${encodeURIComponent(contact)}`);
+      if (!active() || version !== loadVersion) return;
+      status.textContent = '';
+      const messages = document.createElement('ul');
+      const delivery = {
+        sent: 'sent', sending: 'awaiting confirmation', failed: 'failed', unknown: 'delivery unconfirmed'
+      };
+      for (const message of data.messages) {
+        const row = document.createElement('li');
+        const label = message.direction === 'incoming' ? 'Customer' : `Adswise (${delivery[message.status]})`;
+        row.textContent = `${label} · ${new Date(message.occurred_at).toLocaleString()} — ${message.body}`;
+        row.style.whiteSpace = 'pre-wrap';
+        row.style.overflowWrap = 'anywhere';
+        messages.append(row);
+      }
+      thread.append(messages);
+      if (!data.can_reply) {
+        const note = document.createElement('p');
+        note.className = 'sub';
+        note.textContent = 'The 24-hour reply window has closed.';
+        thread.append(note);
+        return;
+      }
+      const form = document.createElement('form');
+      form.innerHTML = `
+        <label>Reply <textarea name="reply" rows="3" maxlength="2000" required></textarea></label>
+        <button class="primary" type="submit">Send reply</button>`;
+      const input = form.elements.reply;
+      form.addEventListener('submit', async event => {
+        event.preventDefault();
+        const text = input.value.trim();
+        if (!active() || sending || !text || select.value !== contact) return;
+        const button = form.querySelector('button');
+        input.readOnly = true;
+        sending = refreshButton.disabled = select.disabled = button.disabled = true;
+        try {
+          const result = await req(`${base}/${encodeURIComponent(contact)}/reply`, 'POST', {
+            text, request_id: crypto.randomUUID()
+          });
+          if (!active()) return;
+          toast(result.status === 'sent' ? 'Messenger reply sent.' :
+            result.status === 'failed' ? 'Meta rejected the reply.' :
+            'Delivery is unconfirmed. Check Messenger before sending again.', result.status !== 'sent');
+          await loadThread();
+        } catch (error) {
+          if (active()) {
+            toast(error.message, true);
+            await loadThread();
+          }
+        } finally {
+          sending = refreshButton.disabled = select.disabled = button.disabled = false;
+          input.readOnly = false;
+        }
+      });
+      thread.append(form);
+    } catch (error) {
+      if (active() && version === loadVersion) status.textContent = error.message;
+    }
+  }
+
+  async function loadInbox() {
+    const version = ++loadVersion;
+    const selected = select.value;
+    select.disabled = refreshButton.disabled = true;
+    thread.replaceChildren();
+    status.textContent = 'Loading Messenger inbox…';
+    try {
+      const data = await req(base);
+      if (!active() || version !== loadVersion) return;
+      select.replaceChildren(...data.conversations.map(({contact_id, preview}) =>
+        new Option(`${contact_id} · ${preview.slice(0, 80)}`, contact_id)));
+      select.parentElement.hidden = !data.conversations.length;
+      if (!data.conversations.length) {
+        status.textContent = 'No Messenger messages yet.';
+        return;
+      }
+      if (data.conversations.some(item => item.contact_id === selected)) select.value = selected;
+      await loadThread();
+    } catch (error) {
+      if (active()) status.textContent = error.message;
+    } finally {
+      select.disabled = refreshButton.disabled = false;
+    }
+  }
+
+  select.addEventListener('change', loadThread);
+  refreshButton.addEventListener('click', loadInbox);
+  loadInbox();
+}
+
+function accountsV4(){accountsV3();const d=state.workspace,c=d.integrations?.meta||{status:'not_connected'},panel=$('viewContent').querySelector('.panel'),heading=[...panel.querySelectorAll('h4')].find(x=>x.textContent==='Meta Ads'),row=heading?.closest('.provider');if(row){heading.nextElementSibling.textContent=c.status==='connected'?`${c.account_name||'Meta Ads'} · ${c.customer_id}`:c.status==='authorized'?'Meta authorized. Choose the ad account, Page, Instagram account and Pixel for this workspace.':c.status==='reauth_required'?'Meta authorization expired or was revoked. Reconnect to continue.':'Connect Facebook and Instagram advertising through official Meta authorization.';const b=row.querySelector('.badge');b.textContent={connected:'Connected',authorized:'Assets required',reauth_required:'Reconnect required'}[c.status]||'Not connected';b.className=`badge ${c.status==='connected'?'approved':c.status==='not_connected'?'':'pending'}`;const actions=row.nextElementSibling;if(actions?.classList.contains('line-actions'))actions.innerHTML=`${btn(c.status==='not_connected'?'Connect Meta Ads':'Reconnect Meta Ads','meta-connect','primary')}${(c.status==='authorized'||c.status==='connected')&&metaIsOwner()?btn('Choose Meta assets','meta-assets','secondary'):''}${c.status!=='not_connected'?btn('Disconnect','meta-disconnect','danger','style="margin-left:auto"'):''}`}$('viewContent').insertAdjacentHTML('beforeend',metaPanel());renderMessengerPanel();if(c.status!=='not_connected'&&state.metaHealth?.tenant!==state.tenant&&!state.metaHealthLoading){state.metaHealthLoading=true;loadMetaHealth(false).finally(()=>{state.metaHealthLoading=false})}}
 function metaOptions(items,selected,placeholder){return `${placeholder?`<option value="">${esc(placeholder)}</option>`:''}${items.map(i=>`<option value="${esc(i.id)}" ${i.id===selected?'selected':''} ${i.available===false?'disabled':''}>${esc(i.name||(i.username?'@'+i.username:i.id))} · ${esc(i.id)}${i.currency?` · ${esc(i.currency)}`:''}${i.status_label&&i.status_label!=='Active'?` (${esc(i.status_label)})`:''}${i.available===false?` — ${esc(i.unavailable_reason)}`:''}</option>`).join('')}`}
 async function openMetaAssets(adAccount=''){const x=await req(`${metaBase()}/assets${adAccount?`?ad_account_id=${encodeURIComponent(adAccount)}`:''}`),f=$('metaAssetsForm'),s=x.selected||{};state.metaAssets=x;f.elements.ad_account_id.innerHTML=metaOptions(x.ad_accounts,x.ad_account_id,x.ad_account_id?'':'Choose an ad account');f.elements.page_id.innerHTML=metaOptions(x.pages,s.page_id,'No Page yet (required before launching)');f.elements.instagram_account_id.innerHTML=metaOptions(x.instagram_accounts,s.instagram_account_id,'No Instagram account');f.elements.pixel_id.innerHTML=metaOptions(x.pixels,s.pixel_id,'No Pixel (required for booking and lead campaigns)');$('metaAssetsWarnings').textContent=(x.warnings||[]).join(' ');$('metaAssetsWarnings').classList.toggle('hidden',!(x.warnings||[]).length)}
 function dailyWithinBudget(total,days){return Math.min(Math.floor(Number(total||0)*100/Math.max(1,Number(days)||1))/100,70).toFixed(2)}
