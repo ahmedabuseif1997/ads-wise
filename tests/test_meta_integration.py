@@ -1465,3 +1465,59 @@ def test_messenger_webhook_and_reply_are_scoped_and_idempotent(client, monkeypat
     with main.connect() as db:
         db.execute('INSERT INTO tenants VALUES(?,?,?)', (other, 'Other workspace', main.utcnow()))
     assert client.get(base.replace(tenant, other)).status_code == 404
+
+
+def test_messenger_reviewer_only_sees_challenge_and_can_reply_once(client, monkeypatch):
+    tenant, _ = session(client)
+    page = '1401569339703445'
+    code = 'd2d67235de29ab359e60b902'
+    password = 'a-long-generated-reviewer-password'
+    config = {
+        'META_APP_SECRET': 'test-secret', 'META_WEBHOOK_VERIFY_TOKEN': 'test-token',
+        'META_MESSENGER_WORKSPACE_ID': tenant, 'META_MESSENGER_PAGE_ID': page,
+        'META_MESSENGER_PAGE_TOKEN': 'test-page-token', 'META_MESSENGER_REVIEW_PASSWORD': password,
+        'META_MESSENGER_REVIEW_CODE': code,
+        'META_MESSENGER_REVIEW_EXPIRES_AT': (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+    }
+    for key, value in config.items():
+        monkeypatch.setattr(main, key, value)
+    client.cookies.clear()
+    client.auth = ('meta-messenger-review', password)
+    message_path = '/review/messenger/messages'
+    reply_path = '/review/messenger/reply'
+    assert client.get('/review/messenger').status_code == 200
+    assert client.get(message_path, auth=('meta-messenger-review', 'wrong')).status_code == 401
+    assert client.get(f'/api/workspaces/{tenant}/integrations/meta/messenger').status_code == 401
+
+    challenge = f'Adswise Meta review {code}'
+    now = int(time.time() * 1000)
+    assert main.meta_messenger_ingest(page, [
+        {'message': {'mid': 'test', 'text': challenge}, 'sender': {'id': '123'},
+         'recipient': {'id': page}, 'timestamp': now},
+        {'message': {'mid': 'private', 'text': 'Private customer chat'}, 'sender': {'id': '456'},
+         'recipient': {'id': page}, 'timestamp': now},
+    ]) == 2
+    inbox = client.get(message_path).json()
+    assert inbox['challenge'] == challenge
+    assert [message['body'] for message in inbox['messages']] == [challenge]
+
+    calls = []
+
+    def graph(method, path, token, params, **kwargs):
+        calls.append(json.loads(params['recipient']))
+        return {'message_id': 'review-reply'}
+
+    monkeypatch.setattr(main, 'meta_graph', graph)
+    with main.connect() as db:
+        private = main.qrow(db, "SELECT id FROM meta_messenger_messages WHERE remote_id='private'")
+    headers = {'X-Adswise-Review': '1'}
+    assert client.post(reply_path, json={'message_id': private['id'], 'text': 'Hello'},
+                       headers=headers).status_code == 404
+    reply = {'message_id': inbox['messages'][0]['id'], 'text': 'Review reply'}
+    assert client.post(reply_path, json=reply).status_code == 403
+    assert client.post(reply_path, json=reply, headers=headers).json()['status'] == 'sent'
+    assert client.post(reply_path, json=reply, headers=headers).json()['status'] == 'sent'
+    assert calls == [{'id': '123'}]
+    assert client.get(message_path).json()['messages'][0]['reply'] == {'body': 'Review reply', 'status': 'sent'}
+    monkeypatch.setattr(main, 'META_MESSENGER_REVIEW_EXPIRES_AT', '2000-01-01T00:00:00+00:00')
+    assert client.get(message_path).status_code == 404
