@@ -607,6 +607,15 @@ def test_cloud_meta_schedule_is_authenticated_scoped_and_cools_between_batches(c
     assert result.json()['request_count'] == 7 and len(fake.calls) == initial + 7
     assert client.post(endpoint, headers=headers).status_code == 204
     assert len(fake.calls) == initial + 7 and not fake.posts()
+    vercel_endpoint = '/api/internal/meta/vercel-refresh'
+    monkeypatch.setenv('CRON_SECRET', 'vercel-test-secret')
+    cron_headers = {'Authorization': 'Bearer vercel-test-secret'}
+    monkeypatch.setenv('VERCEL_ENV', 'preview')
+    assert client.get(vercel_endpoint, headers=cron_headers).status_code == 404
+    monkeypatch.setenv('VERCEL_ENV', 'production')
+    assert client.get(vercel_endpoint, headers=headers).status_code == 401
+    assert client.get(vercel_endpoint, headers=cron_headers).status_code == 204
+    assert len(fake.calls) == initial + 7
 
 
 def test_meta_errors_are_classified_and_expired_tokens_require_reconnect(client, fake):

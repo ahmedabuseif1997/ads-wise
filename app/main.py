@@ -4050,7 +4050,17 @@ def meta_safe_refresh_guard(tenant_id: str, minimum_age_seconds: int = 15 * 60) 
 
 @app.post('/api/internal/meta/scheduled-refresh')
 def scheduled_meta_refresh(request: Request):
-    secret = os.getenv('META_REFRESH_SCHEDULE_SECRET', '')
+    return run_scheduled_meta_refresh(request, os.getenv('META_REFRESH_SCHEDULE_SECRET', ''))
+
+
+@app.get('/api/internal/meta/vercel-refresh')
+def vercel_meta_refresh(request: Request):
+    if os.getenv('VERCEL_ENV') != 'production':
+        raise HTTPException(404, 'Not found')
+    return run_scheduled_meta_refresh(request, os.getenv('CRON_SECRET', ''))
+
+
+def run_scheduled_meta_refresh(request: Request, secret: str):
     supplied = request.headers.get('authorization', '').encode()
     if not secret or not hmac.compare_digest(supplied, f'Bearer {secret}'.encode()):
         raise HTTPException(401, 'Unauthorized')
