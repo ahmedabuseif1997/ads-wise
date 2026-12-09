@@ -4306,9 +4306,10 @@ def meta_safe_refresh_guard(tenant_id: str, minimum_age_seconds: int = 15 * 60) 
 
 @app.post('/api/internal/meta/scheduled-refresh')
 def scheduled_meta_refresh(request: Request):
-    secret = os.getenv('META_REFRESH_SCHEDULE_SECRET', '')
+    secrets = (os.getenv('META_REFRESH_SCHEDULE_SECRET', ''),
+               os.getenv('META_REFRESH_CLOUDFLARE_SECRET', ''))
     supplied = request.headers.get('authorization', '').encode()
-    if not secret or not hmac.compare_digest(supplied, f'Bearer {secret}'.encode()):
+    if not any(secret and hmac.compare_digest(supplied, f'Bearer {secret}'.encode()) for secret in secrets):
         raise HTTPException(401, 'Unauthorized')
     tenant_id = os.getenv('META_REFRESH_SCHEDULE_TENANT', '').strip()
     expected_account = os.getenv('META_REFRESH_SCHEDULE_ACCOUNT', '').strip()

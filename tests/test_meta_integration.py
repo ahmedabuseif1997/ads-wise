@@ -578,12 +578,15 @@ def test_guarded_refresh_stops_and_keeps_existing_snapshot(client, fake, monkeyp
 def test_cloud_meta_schedule_is_authenticated_scoped_and_cools_between_batches(client, fake, monkeypatch):
     tid, _ = ready_workspace(client, fake)
     monkeypatch.setenv('META_REFRESH_SCHEDULE_SECRET', 'test-scheduler-secret')
+    monkeypatch.setenv('META_REFRESH_CLOUDFLARE_SECRET', 'test-cloudflare-secret')
     monkeypatch.setenv('META_REFRESH_SCHEDULE_TENANT', tid)
     monkeypatch.setenv('META_REFRESH_SCHEDULE_ACCOUNT', 'act_222')
     endpoint = '/api/internal/meta/scheduled-refresh'
     headers = {'Authorization': 'Bearer test-scheduler-secret'}
+    cloudflare_headers = {'Authorization': 'Bearer test-cloudflare-secret'}
     initial = len(fake.calls)
     assert client.post(endpoint).status_code == 401
+    assert client.post(endpoint, headers={'Authorization': 'Bearer wrong-secret'}).status_code == 401
     assert client.post(endpoint, headers=headers).status_code == 409
     monkeypatch.setenv('META_REFRESH_SCHEDULE_ACCOUNT', 'act_111')
     assert client.post(endpoint, headers=headers).status_code == 409
@@ -602,9 +605,12 @@ def test_cloud_meta_schedule_is_authenticated_scoped_and_cools_between_batches(c
     monkeypatch.setattr(main, 'meta_graph', REAL_META_GRAPH)
     monkeypatch.setattr(main.httpx, 'get', lambda url, *, params, timeout:
                         httpx.Response(200, json=fake('GET', url.split('/', 4)[4], params['access_token'], params)))
-    result = client.post(endpoint, headers=headers)
+    result = client.post(endpoint, headers=cloudflare_headers)
     assert result.status_code == 200, result.text
     assert result.json()['request_count'] == 7 and len(fake.calls) == initial + 7
+    assert client.post(endpoint, headers=headers).status_code == 204
+    monkeypatch.delenv('META_REFRESH_CLOUDFLARE_SECRET')
+    assert client.post(endpoint, headers=cloudflare_headers).status_code == 401
     assert client.post(endpoint, headers=headers).status_code == 204
     assert len(fake.calls) == initial + 7 and not fake.posts()
 
