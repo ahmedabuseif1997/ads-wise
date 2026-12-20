@@ -1,10 +1,11 @@
 # Stripe integration plan — Lia97 / Adwise
 
-Status: **plan, not implemented.** No Stripe code exists in this repository yet.
+Status: **Adwise SaaS billing implemented** (`app/billing.py`, `tests/test_billing.py`, Billing panel in
+Controls & Team). Invoicing, Payment Links and live Tax setup are Dashboard work, not code (sections 3–4).
 
 Source: Stripe plugin `stripe@anthropic-plugin-directory` v0.17.4, skill `stripe-best-practices`
-(the `stripe_implementation_planner` MCP tool was not loadable in the session that wrote this; the
-plugin's MCP server `https://mcp.stripe.com` needs a session reload plus Stripe OAuth).
+(the `stripe_implementation_planner` MCP tool was not loadable; the CLI route `stripe tools plan` was tried
+with the sandbox key and the endpoint answered "Unrecognized request URL" — not enabled for this account).
 
 Pinned versions (from the skill): API `2026-12-16.endive`, `stripe` Python SDK `17.2.0`.
 
@@ -27,10 +28,11 @@ billing variants (monthly vs annual, currency). No deprecated `plan` objects.
 Billing owner = **tenant (workspace)**. One Stripe Customer per tenant.
 
 ### Tables (both SQLite and Postgres paths)
-- `billing_customers(tenant_id PK, stripe_customer_id UNIQUE, created_at)`
-- `billing_subscriptions(stripe_subscription_id PK, tenant_id, status, price_id, product_id,
-  current_period_end, cancel_at_period_end, updated_at)`
-- `stripe_webhook_events(event_id PK, type, received_at, processed_at)` — idempotency.
+- `billing_customers(tenant_id PK, stripe_customer_id UNIQUE, livemode, created_at)`
+- `billing_subscriptions(stripe_subscription_id PK, tenant_id, stripe_customer_id, status, price_id, lookup_key,
+  product_id, product_name, current_period_end, cancel_at_period_end, livemode, updated_at)`
+- `stripe_webhook_events(event_id PK, type, livemode, status, attempts, error, received_at, processed_at)` —
+  idempotency; `failed` rows are reprocessed on Stripe's retry.
 
 ### Endpoints
 | Method / path | Auth | Purpose |
@@ -38,6 +40,7 @@ Billing owner = **tenant (workspace)**. One Stripe Customer per tenant.
 | `POST /api/workspaces/{tenant_id}/billing/checkout` | owner of tenant | Create/reuse Customer, create subscription Checkout Session, return `url` |
 | `POST /api/workspaces/{tenant_id}/billing/portal` | owner of tenant | Customer Portal session, return `url` |
 | `GET /api/workspaces/{tenant_id}/billing` | member | Current plan/status from local DB |
+| `GET /api/billing/plans` | signed in | Catalog: active recurring Prices whose `lookup_key` starts with `STRIPE_PLAN_PREFIX` (5-min cache) |
 | `POST /api/stripe/webhook` | Stripe signature | Event handler (raw body, `construct_event`) |
 
 ### Checkout Session parameters
@@ -53,8 +56,9 @@ Billing owner = **tenant (workspace)**. One Stripe Customer per tenant.
 Fulfilment / lifecycle:
 `checkout.session.completed`, `checkout.session.async_payment_succeeded`,
 `checkout.session.async_payment_failed`, `customer.subscription.created`,
-`customer.subscription.updated`, `customer.subscription.deleted`, `invoice.paid`,
-`invoice.payment_failed`, `customer.updated`.
+`customer.subscription.updated`, `customer.subscription.deleted`, `customer.subscription.paused`,
+`customer.subscription.resumed`, `invoice.paid`, `invoice.payment_failed`.
+(`customer.updated` not subscribed: no Customer fields are stored locally.)
 Risk: `charge.dispute.created`, `charge.refunded`, `radar.early_fraud_warning.created`.
 
 Rules: verify signature first; dedupe on `event.id`; fulfil only when `payment_status != "unpaid"`;
@@ -62,8 +66,9 @@ resolve tenant via Stripe object graph (session/invoice → subscription → cus
 `billing_customers`), metadata only as fallback; re-fetch the Subscription from the API before
 writing state (events can arrive out of order); return 2xx fast.
 
-Entitlement gate: tenant is "paid" when subscription `status in {"active", "trialing"}`;
-`past_due` → grace banner; `unpaid`/`canceled` → read-only.
+Entitlement: paid when subscription `status in {"active", "trialing"}`. With `BILLING_ENFORCEMENT=true`,
+owner/manager writes return `402` otherwise (reads and billing endpoints stay open). Default off so existing
+workspaces are not locked out before plans exist. Risk events write `billing.<event>` audit rows.
 
 ### SDK usage
 ```python
@@ -105,8 +110,8 @@ status changes VAT treatment for any Lia97 service — confirm with the tax advi
 - Separate keys per environment: local sandbox, CI sandbox, production live.
 - Storage: Vercel **sensitive** environment variables (write-only). Never in Git, `.env` committed
   files, logs or error messages.
-- Env vars: `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_IDS` (JSON map
-  `plan_key → price_id`), `STRIPE_PORTAL_CONFIGURATION_ID` (optional).
+- Env vars: see `docs/environment.md` → Stripe billing. Catalog uses Price `lookup_key`s (e.g.
+  `adwise_starter_monthly`), so plans change in the Dashboard without a deploy.
 - Pre-commit / CI secret scan for `[sr]k_(live|test)_`.
 - If Stripe.js is ever loaded: CSP `script-src`, `frame-src`, `connect-src` include `https://*.stripe.com`.
   Hosted Checkout (redirect) does not need Stripe.js.
@@ -127,8 +132,23 @@ status changes VAT treatment for any Lia97 service — confirm with the tax advi
 - Terms/refund policy pages linked from Checkout.
 - Run Stripe's go-live checklist: https://docs.stripe.com/get-started/checklist/go-live.md
 
-## 8. Open decisions (block implementation)
-1. Target app: Adwise (`ads-wise.com`, this repo) only, or also lia97.com (separate codebase)?
+## 8. Sandbox verification (2026-12-20)
+- Real sandbox: Checkout Session (`automatic_tax` on and off, `integration_identifier`, tax ID collection) and
+  Customer Portal session created successfully through the app endpoints; test objects archived/deleted after.
+- Sandbox Tax Settings `status` = `pending` (no head office), no registrations → **tax collected = 0** until
+  section 4 steps 1–2 are done.
+
+## 9. Activation steps (Dashboard)
+1. Products → one Product per plan; Prices monthly/annual with lookup keys `adwise_<plan>_<interval>`,
+   `tax_behavior` set, product tax code chosen from the Tax Codes list.
+2. Tax → Settings: head office; Locations: UAE registration (TRN) if FTA-registered.
+3. Settings → Billing → Customer portal: allow plan switch between `adwise_` prices, cancellation policy.
+4. Developers → Webhooks: endpoint `https://ads-wise.com/api/stripe/webhook`, events from section 2.
+5. Vercel sensitive env vars: `STRIPE_SECRET_KEY` (restricted), `STRIPE_WEBHOOK_SECRET`. Redeploy.
+6. Repeat 1–5 in live mode with live keys; consider `BILLING_ENFORCEMENT=true` once all workspaces are on a plan.
+
+## 10. Open decisions
+1. lia97.com (separate codebase) — not in scope of this repo.
 2. Adwise plans: names, monthly/annual amounts, currency (AED/USD), free trial length.
 3. Tax behavior: prices shown inclusive or exclusive of VAT.
 4. FTA VAT registration status (TRN) of the Lia97 entity.

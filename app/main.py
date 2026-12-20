@@ -408,6 +408,7 @@ def init_db():
                 db.execute('ALTER TABLE tracking_configs ADD COLUMN heatmaps_enabled INTEGER NOT NULL DEFAULT 0')
             if 'allowed_domains' not in tracking_columns:
                 db.execute("ALTER TABLE tracking_configs ADD COLUMN allowed_domains TEXT NOT NULL DEFAULT '[]'")
+        billing.init_tables(db)
         first_user = qrow(db, 'SELECT id FROM users LIMIT 1')
         if not first_user:
             email = os.getenv('ADMIN_EMAIL', '').strip().lower()
@@ -511,6 +512,7 @@ def tenant_writer(tenant_id: str, request: Request, user=Depends(mutation_user))
         raise HTTPException(423, 'This workspace is paused by the platform administrator')
     if m['role'] != 'owner':
         raise HTTPException(403, 'Owner approval required')
+    enforce_billing(tenant_id, request)
     return {**user, 'role': m['role']}
 
 
@@ -529,7 +531,16 @@ def tenant_editor(tenant_id: str, request: Request, user=Depends(mutation_user))
         raise HTTPException(423, 'This workspace is paused by the platform administrator')
     if m['role'] not in ('owner', 'manager'):
         raise HTTPException(403, 'Manager or owner access required')
+    enforce_billing(tenant_id, request)
     return {**user, 'role': m['role']}
+
+
+def enforce_billing(tenant_id: str, request: Request):
+    """Optional paywall (BILLING_ENFORCEMENT=true): writes need an active/trialing subscription."""
+    if not billing.BILLING_ENFORCEMENT or request.url.path.startswith(f'/api/workspaces/{tenant_id}/billing'):
+        return
+    with connect() as db:
+        billing.require_entitlement(db, tenant_id)
 
 
 def fils(value) -> int:
@@ -6993,3 +7004,7 @@ async def agent_plan(tenant_id: str, body: AgentBody, user=Depends(tenant_editor
         audit(db,user['user_id'],tenant_id,'agent.plan_generated',{'provider':body.provider,'mode':label,
                                                                    'budget_aed':body.budget_aed})
     return {'plan':plan, 'mode':label,'published':False,'ad_spend_aed':'0.00'}
+
+
+from app import billing  # noqa: E402  (imports app.main; must stay last)
+app.include_router(billing.router)

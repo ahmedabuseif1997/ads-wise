@@ -54,6 +54,16 @@ All routes are defined in `app/main.py`. `{tenant_id}` is a workspace ID. Every 
 | POST | `/api/workspaces/{tenant_id}/emergency-stop` | Stop new approvals and planning, and pause every Meta campaign Adswise launched for this workspace |
 | POST | `/api/workspaces/{tenant_id}/resume-automation` | Lift the emergency stop |
 
+## Billing (Stripe)
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/billing/plans` | Signed-in users: active recurring Prices with the `STRIPE_PLAN_PREFIX` lookup key (`{configured, plans[]}`) |
+| GET | `/api/workspaces/{tenant_id}/billing` | Member: `{configured, enforced, status, entitled, plan, current_period_end, cancel_at_period_end, has_customer, can_manage}` |
+| POST | `/api/workspaces/{tenant_id}/billing/checkout` | Owner, CSRF: `{"lookup_key"}` → `{url}` of a subscription Checkout Session. `409` if a subscription is already open. Audited as `billing.checkout_started` |
+| POST | `/api/workspaces/{tenant_id}/billing/portal` | Owner, CSRF: → `{url}` of the Stripe Customer Portal |
+| POST | `/api/stripe/webhook` | Stripe only (signature verified, deduplicated by event ID). Non-2xx makes Stripe retry |
+
 ## Campaigns
 
 | Method | Path | Purpose |

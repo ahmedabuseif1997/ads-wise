@@ -83,3 +83,17 @@ If no provider is configured, the UI labels results "Template only (AI not confi
 | `TIKTOK_MARKETING_API_VERSION` | Campaign/read API version; `v1.3` | No |
 
 TikTok is not configured in production yet.
+
+## Stripe billing
+
+See [`stripe-integration-plan.md`](stripe-integration-plan.md). Billing is off until `STRIPE_SECRET_KEY` is set.
+
+| Variable | Purpose | On Vercel |
+|---|---|---|
+| `STRIPE_SECRET_KEY` | **Restricted** key (`rk_live_…` / `rk_test_…`). Permissions: Customers write, Checkout Sessions write, Customer portal write, Prices + Products read, Subscriptions read, Invoices read, Invoice payments read | Sensitive variable |
+| `STRIPE_WEBHOOK_SECRET` | Signing secret (`whsec_…`) of the endpoint `https://ads-wise.com/api/stripe/webhook` | Sensitive variable |
+| `STRIPE_PLAN_PREFIX` | Only active recurring Prices whose `lookup_key` starts with this are offered; default `adwise_` | Optional |
+| `STRIPE_AUTOMATIC_TAX` | `true` (default) enables Stripe Tax on Checkout. Collects nothing until Tax head office + registration exist | Optional |
+| `STRIPE_TRIAL_DAYS` | Free-trial days on new subscriptions; `0` = none | Optional |
+| `STRIPE_PORTAL_CONFIGURATION_ID` | Customer Portal configuration (`bpc_…`); blank = account default | Optional |
+| `BILLING_ENFORCEMENT` | `true` = owner/manager writes return `402` unless the workspace subscription is `active`/`trialing`. Reads and billing stay open. Default `false` | Optional |
