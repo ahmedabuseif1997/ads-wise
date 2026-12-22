@@ -376,6 +376,11 @@ def init_db():
           FOREIGN KEY(event_id) REFERENCES meta_webhook_events(id));
         CREATE UNIQUE INDEX IF NOT EXISTS meta_comment_reply_once
           ON meta_comment_actions(tenant_id,comment_id) WHERE remote_reply_id <> '';
+        CREATE TABLE IF NOT EXISTS meta_manual_comment_replies(
+          tenant_id TEXT NOT NULL, asset_type TEXT NOT NULL, asset_id TEXT NOT NULL,
+          comment_id TEXT NOT NULL, status TEXT NOT NULL, remote_reply_id TEXT NOT NULL DEFAULT '',
+          PRIMARY KEY(tenant_id,asset_type,asset_id,comment_id),
+          FOREIGN KEY(tenant_id) REFERENCES tenants(id) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS meta_messenger_messages(
           id TEXT NOT NULL, tenant_id TEXT NOT NULL, page_id TEXT NOT NULL, contact_id TEXT NOT NULL,
           remote_id TEXT NOT NULL DEFAULT '', direction TEXT NOT NULL, body TEXT NOT NULL,
@@ -4239,10 +4244,89 @@ def meta_messenger_review_reply(body: MetaMessengerReviewReply, request: Request
 @app.get('/api/workspaces/{tenant_id}/integrations/meta/comments')
 def meta_comments(tenant_id: str, user=Depends(tenant_member)):
     with connect() as db:
-        rows = qrows(db, '''SELECT id,comment_id,asset_type,asset_id,comment_text,classification,
-                            policy_decision,action,status,created_at FROM meta_comment_actions
-                            WHERE tenant_id=? ORDER BY created_at DESC LIMIT 100''', (tenant_id,))
+        rows = qrows(db, '''SELECT a.id,a.comment_id,a.asset_type,a.asset_id,a.comment_text,
+                            a.classification,a.policy_decision,a.action,a.status,a.created_at,
+                            COALESCE(r.status,'') AS reply_status
+                            FROM meta_comment_actions a LEFT JOIN meta_manual_comment_replies r
+                            ON r.tenant_id=a.tenant_id AND r.asset_type=a.asset_type
+                            AND r.asset_id=a.asset_id AND r.comment_id=a.comment_id
+                            WHERE a.tenant_id=? ORDER BY a.created_at DESC LIMIT 100''', (tenant_id,))
     return {'comments': rows}
+
+
+class MetaManualCommentReply(BaseModel):
+    text: str = Field(min_length=1, max_length=500)
+
+
+@app.post('/api/workspaces/{tenant_id}/integrations/meta/comments/{action_id}/reply')
+def meta_manual_comment_reply(tenant_id: str, action_id: str, body: MetaManualCommentReply,
+                              user=Depends(tenant_editor)):
+    reply = body.text.strip()
+    if not reply or '\0' in reply:
+        raise HTTPException(422, 'Enter a reply')
+    with connect() as db:
+        comment = qrow(db, '''SELECT a.*,s.granted_scopes,s.page_id AS connected_page_id FROM meta_comment_actions a
+            JOIN meta_connection_state s ON s.tenant_id=a.tenant_id
+            JOIN provider_resource_bindings b ON b.tenant_id=a.tenant_id
+              AND b.provider='meta' AND b.resource_id=a.asset_id
+            WHERE a.id=? AND a.tenant_id=? AND
+              ((a.asset_type='facebook' AND b.resource_type='page' AND s.page_id=a.asset_id) OR
+               (a.asset_type='instagram' AND b.resource_type='instagram_account' AND s.instagram_id=a.asset_id))''',
+                       (action_id, tenant_id))
+    if not comment or not re.fullmatch(r'[0-9]{1,30}(?:_[0-9]{1,30})?', comment['comment_id']):
+        raise HTTPException(404, 'Comment not found on a connected Meta asset')
+    facebook = comment['asset_type'] == 'facebook'
+    required = {'pages_manage_engagement'} if facebook else {'instagram_basic', 'instagram_manage_comments'}
+    if not required.issubset(json.loads(comment['granted_scopes'] or '[]')):
+        raise HTTPException(403, 'Reconnect Meta with the comment permissions for this platform')
+    token = meta_access_token(meta_ready_connection(tenant_id))
+    meta_guard(tenant_id)
+    identity = (tenant_id, comment['asset_type'], comment['asset_id'], comment['comment_id'])
+    with connect() as db:
+        reserved = db.execute('''INSERT INTO meta_manual_comment_replies
+            (tenant_id,asset_type,asset_id,comment_id,status)
+            VALUES(?,?,?,?,'sending') ON CONFLICT(tenant_id,asset_type,asset_id,comment_id)
+            DO UPDATE SET status='sending' WHERE meta_manual_comment_replies.status='failed' ''', identity).rowcount
+        if not reserved:
+            existing = qrow(db, '''SELECT status FROM meta_manual_comment_replies
+                WHERE tenant_id=? AND asset_type=? AND asset_id=? AND comment_id=?''', identity)
+            return {'status': existing['status']}
+        audit(db, user['user_id'], tenant_id, 'integration.meta_comment_reply_started', {'action_id': action_id})
+
+    status, remote_id = 'unknown', ''
+    try:
+        page_id = comment['connected_page_id']
+        if not re.fullmatch(r'[0-9]{1,30}', page_id or ''):
+            raise MetaAPIError('missing_permission')
+        if facebook:
+            page, token = meta_page_context(token, page_id)
+        else:
+            page = meta_graph('GET', page_id, token, {'fields': 'id,access_token,instagram_business_account{id}'})
+            if (page.get('instagram_business_account') or {}).get('id') != comment['asset_id']:
+                raise MetaAPIError('missing_permission')
+            token = page.get('access_token')
+        if not token or page.get('id') != page_id:
+            raise MetaAPIError('missing_permission')
+    except MetaAPIError:
+        # The request never reached the reply endpoint.
+        status = 'failed'
+    else:
+        edge = 'comments' if facebook else 'replies'
+        try:
+            data = meta_graph('POST', f"{comment['comment_id']}/{edge}", token, {'message': reply}, timeout=15)
+            if isinstance(data.get('id'), str) and data['id']:
+                status, remote_id = 'sent', data['id']
+        except MetaAPIError as exc:
+            if exc.kind in ('missing_permission', 'token_invalid', 'token_expired', 'asset_unavailable',
+                            'cooling_down', 'rate_limited', 'policy_blocked', 'invalid_request'):
+                status = 'failed'
+    with connect() as db:
+        db.execute('''UPDATE meta_manual_comment_replies SET status=?,remote_reply_id=?
+            WHERE tenant_id=? AND asset_type=? AND asset_id=? AND comment_id=?''',
+                   (status, remote_id, *identity))
+        audit(db, user['user_id'], tenant_id, 'integration.meta_comment_reply',
+              {'action_id': action_id, 'platform': comment['asset_type'], 'status': status})
+    return {'status': status}
 
 
 @app.get('/api/workspaces/{tenant_id}/integrations/meta/rate-health')
