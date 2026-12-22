@@ -1527,3 +1527,51 @@ def test_messenger_reviewer_only_sees_challenge_and_can_reply_once(client, monke
     assert client.get(message_path).json()['messages'][0]['reply'] == {'body': 'Review reply', 'status': 'sent'}
     monkeypatch.setattr(main, 'META_MESSENGER_REVIEW_EXPIRES_AT', '2000-01-01T00:00:00+00:00')
     assert client.get(message_path).status_code == 404
+
+
+@pytest.mark.parametrize('platform,asset,comment_id,endpoint,token,scopes', [
+    ('facebook', '501', '501_123', '501_123/comments', 'page-token', ['pages_manage_engagement']),
+    ('instagram', '601', '123', '123/replies', 'token-A', ['instagram_basic', 'instagram_manage_comments']),
+])
+@pytest.mark.parametrize('uncertain', [False, True])
+def test_manual_comment_reply_is_scoped_and_deduplicated(
+    client, fake, monkeypatch, platform, asset, comment_id, endpoint, token, scopes, uncertain,
+):
+    tenant, headers = ready_workspace(client, fake)
+    action_ids = []
+    for binding in ('999', asset, asset):
+        payload = {'id': comment_id, 'sequence': len(action_ids)}
+        event, _ = main.meta_store_webhook_event(tenant, platform, binding, 'comment', payload)
+        main.meta_process_comment_event(event, tenant, {
+            'comment_id': comment_id, 'asset_type': platform, 'asset_id': binding,
+            'author_id': 'commenter', 'text': 'What time do you open?',
+        })
+        with main.connect() as db:
+            action_ids.append(main.qrow(db, 'SELECT id FROM meta_comment_actions WHERE event_id=?', (event,))['id'])
+
+    calls = []
+
+    def graph(method, path, access_token, params, timeout):
+        assert (method, path, access_token, params) == ('POST', endpoint, token, {'message': 'We open at nine.'})
+        calls.append(path)
+        if uncertain:
+            raise main.MetaAPIError('network')
+        return {'id': '85329'}
+
+    monkeypatch.setattr(main, 'meta_graph', graph)
+    monkeypatch.setattr(main, 'meta_page_context', lambda *_: ({'id': '501'}, 'page-token'))
+    base = f'/api/workspaces/{tenant}/integrations/meta/comments'
+    message = {'text': 'We open at nine.'}
+    assert client.post(f'{base}/{action_ids[0]}/reply', headers=headers, json=message).status_code == 404
+    assert client.post(f'{base}/{action_ids[1]}/reply', headers=headers, json=message).status_code == 403
+    main.meta_save_granted_scopes(tenant, [*main.META_REQUIRED_SCOPES, *scopes])
+    viewer, viewer_headers = member_client(tenant, 'comment-viewer@example.com', 'viewer')
+    assert viewer.post(f'{base}/{action_ids[1]}/reply', headers=viewer_headers, json=message).status_code == 403
+    expected = 'unknown' if uncertain else 'sent'
+    for action_id in action_ids[1:]:
+        response = client.post(f'{base}/{action_id}/reply', headers=headers, json=message)
+        assert response.status_code == 200, response.text
+        assert response.json() == {'status': expected}
+    rows = client.get(base).json()['comments']
+    assert [row['reply_status'] for row in rows if row['asset_id'] == asset] == [expected, expected]
+    assert calls == [endpoint]
