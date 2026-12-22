@@ -1531,7 +1531,7 @@ def test_messenger_reviewer_only_sees_challenge_and_can_reply_once(client, monke
 
 @pytest.mark.parametrize('platform,asset,comment_id,endpoint,token,scopes', [
     ('facebook', '501', '501_123', '501_123/comments', 'page-token', ['pages_manage_engagement']),
-    ('instagram', '601', '123', '123/replies', 'token-A', ['instagram_basic', 'instagram_manage_comments']),
+    ('instagram', '601', '123', '123/replies', 'page-token', ['instagram_basic', 'instagram_manage_comments']),
 ])
 @pytest.mark.parametrize('uncertain', [False, True])
 def test_manual_comment_reply_is_scoped_and_deduplicated(
@@ -1551,7 +1551,11 @@ def test_manual_comment_reply_is_scoped_and_deduplicated(
 
     calls = []
 
-    def graph(method, path, access_token, params, timeout):
+    def graph(method, path, access_token, params, timeout=None):
+        if method == 'GET':
+            assert (platform, path, access_token) == ('instagram', '501', 'token-A')
+            assert params == {'fields': 'id,access_token,instagram_business_account{id}'}
+            return {'id': '501', 'access_token': 'page-token', 'instagram_business_account': {'id': asset}}
         assert (method, path, access_token, params) == ('POST', endpoint, token, {'message': 'We open at nine.'})
         calls.append(path)
         if uncertain:
