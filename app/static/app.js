@@ -517,7 +517,89 @@ function renderMessengerPanel() {
   loadInbox();
 }
 
-function accountsV4(){accountsV3();const d=state.workspace,c=d.integrations?.meta||{status:'not_connected'},panel=$('viewContent').querySelector('.panel'),heading=[...panel.querySelectorAll('h4')].find(x=>x.textContent==='Meta Ads'),row=heading?.closest('.provider');if(row){heading.nextElementSibling.textContent=c.status==='connected'?`${c.account_name||'Meta Ads'} · ${c.customer_id}`:c.status==='authorized'?'Meta authorized. Choose the ad account, Page, Instagram account and Pixel for this workspace.':c.status==='reauth_required'?'Meta authorization expired or was revoked. Reconnect to continue.':'Connect Facebook and Instagram advertising through official Meta authorization.';const b=row.querySelector('.badge');b.textContent={connected:'Connected',authorized:'Assets required',reauth_required:'Reconnect required'}[c.status]||'Not connected';b.className=`badge ${c.status==='connected'?'approved':c.status==='not_connected'?'':'pending'}`;const actions=row.nextElementSibling;if(actions?.classList.contains('line-actions'))actions.innerHTML=`${btn(c.status==='not_connected'?'Connect Meta Ads':'Reconnect Meta Ads','meta-connect','primary')}${(c.status==='authorized'||c.status==='connected')&&metaIsOwner()?btn('Choose Meta assets','meta-assets','secondary'):''}${c.status!=='not_connected'?btn('Disconnect','meta-disconnect','danger','style="margin-left:auto"'):''}`}$('viewContent').insertAdjacentHTML('beforeend',metaPanel());renderMessengerPanel();if(c.status!=='not_connected'&&state.metaHealth?.tenant!==state.tenant&&!state.metaHealthLoading){state.metaHealthLoading=true;loadMetaHealth(false).finally(()=>{state.metaHealthLoading=false})}}
+function renderMetaCommentsPanel() {
+  if (state.workspace.integrations?.meta?.status !== 'connected') return;
+  const tenant = state.tenant;
+  const base = `/api/workspaces/${encodeURIComponent(tenant)}/integrations/meta/comments`;
+  const panel = document.createElement('section');
+  panel.className = 'panel panel-pad';
+  panel.style.marginTop = '20px';
+  panel.innerHTML = `
+    <h3>Facebook and Instagram comments</h3>
+    <button type="button" class="secondary">Refresh comments</button>
+    <p class="sub" role="status"></p>
+    <div data-meta-comment-list></div>`;
+  $('viewContent').append(panel);
+  const refresh = panel.querySelector('button');
+  const status = panel.querySelector('[role="status"]');
+  const list = panel.querySelector('[data-meta-comment-list]');
+  const active = () => panel.isConnected && tenantReady(tenant) && state.view === 'accounts';
+
+  function renderComment(comment) {
+    const item = document.createElement('article');
+    item.className = 'notice';
+    const heading = document.createElement('strong');
+    heading.textContent = comment.asset_type === 'instagram' ? 'Instagram' : 'Facebook';
+    const message = document.createElement('p');
+    message.textContent = comment.comment_text;
+    item.append(heading, message);
+    if (['sent', 'unknown', 'sending'].includes(comment.reply_status)) {
+      const result = document.createElement('p');
+      result.textContent = comment.reply_status === 'sent' ? 'Reply sent.' :
+        'Delivery is unconfirmed. Check the original post before taking further action.';
+      item.append(result);
+    } else if (metaCanRequest()) {
+      const form = document.createElement('form');
+      form.innerHTML = `
+        <label>Public reply<textarea name="text" required maxlength="500" rows="2"></textarea></label>
+        <button type="submit" class="secondary">Send public reply</button>`;
+      const send = form.querySelector('button');
+      form.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (!active() || refresh.disabled) return;
+        const text = form.elements.text.value.trim();
+        if (!text) return;
+        refresh.disabled = send.disabled = true;
+        try {
+          const result = await req(`${base}/${encodeURIComponent(comment.id)}/reply`, 'POST', {text});
+          if (!active()) return;
+          if (result.status === 'failed') {
+            status.textContent = 'Meta did not accept the reply. Check the connection and comment permissions.';
+            return;
+          }
+          item.replaceWith(renderComment({...comment, reply_status: result.status}));
+          status.textContent = result.status === 'sent' ? 'Reply sent.' : 'Delivery is unconfirmed.';
+        } catch (error) {
+          if (active()) status.textContent = error.message;
+        } finally {
+          refresh.disabled = send.disabled = false;
+        }
+      });
+      item.append(form);
+    }
+    return item;
+  }
+
+  async function loadComments() {
+    if (!active() || refresh.disabled) return;
+    refresh.disabled = true;
+    status.textContent = 'Loading comments…';
+    try {
+      const {comments} = await req(base);
+      if (!active()) return;
+      list.replaceChildren(...comments.map(renderComment));
+      status.textContent = comments.length ? '' : 'No Facebook or Instagram comments yet.';
+    } catch (error) {
+      if (active()) status.textContent = error.message;
+    } finally {
+      refresh.disabled = false;
+    }
+  }
+  refresh.addEventListener('click', loadComments);
+  loadComments();
+}
+
+function accountsV4(){accountsV3();const d=state.workspace,c=d.integrations?.meta||{status:'not_connected'},panel=$('viewContent').querySelector('.panel'),heading=[...panel.querySelectorAll('h4')].find(x=>x.textContent==='Meta Ads'),row=heading?.closest('.provider');if(row){heading.nextElementSibling.textContent=c.status==='connected'?`${c.account_name||'Meta Ads'} · ${c.customer_id}`:c.status==='authorized'?'Meta authorized. Choose the ad account, Page, Instagram account and Pixel for this workspace.':c.status==='reauth_required'?'Meta authorization expired or was revoked. Reconnect to continue.':'Connect Facebook and Instagram advertising through official Meta authorization.';const b=row.querySelector('.badge');b.textContent={connected:'Connected',authorized:'Assets required',reauth_required:'Reconnect required'}[c.status]||'Not connected';b.className=`badge ${c.status==='connected'?'approved':c.status==='not_connected'?'':'pending'}`;const actions=row.nextElementSibling;if(actions?.classList.contains('line-actions'))actions.innerHTML=`${btn(c.status==='not_connected'?'Connect Meta Ads':'Reconnect Meta Ads','meta-connect','primary')}${(c.status==='authorized'||c.status==='connected')&&metaIsOwner()?btn('Choose Meta assets','meta-assets','secondary'):''}${c.status!=='not_connected'?btn('Disconnect','meta-disconnect','danger','style="margin-left:auto"'):''}`}$('viewContent').insertAdjacentHTML('beforeend',metaPanel());renderMessengerPanel();renderMetaCommentsPanel();if(c.status!=='not_connected'&&state.metaHealth?.tenant!==state.tenant&&!state.metaHealthLoading){state.metaHealthLoading=true;loadMetaHealth(false).finally(()=>{state.metaHealthLoading=false})}}
 function metaOptions(items,selected,placeholder){return `${placeholder?`<option value="">${esc(placeholder)}</option>`:''}${items.map(i=>`<option value="${esc(i.id)}" ${i.id===selected?'selected':''} ${i.available===false?'disabled':''}>${esc(i.name||(i.username?'@'+i.username:i.id))} · ${esc(i.id)}${i.currency?` · ${esc(i.currency)}`:''}${i.status_label&&i.status_label!=='Active'?` (${esc(i.status_label)})`:''}${i.available===false?` — ${esc(i.unavailable_reason)}`:''}</option>`).join('')}`}
 async function openMetaAssets(adAccount=''){const x=await req(`${metaBase()}/assets${adAccount?`?ad_account_id=${encodeURIComponent(adAccount)}`:''}`),f=$('metaAssetsForm'),s=x.selected||{};state.metaAssets=x;f.elements.ad_account_id.innerHTML=metaOptions(x.ad_accounts,x.ad_account_id,x.ad_account_id?'':'Choose an ad account');f.elements.page_id.innerHTML=metaOptions(x.pages,s.page_id,'No Page yet (required before launching)');f.elements.instagram_account_id.innerHTML=metaOptions(x.instagram_accounts,s.instagram_account_id,'No Instagram account');f.elements.pixel_id.innerHTML=metaOptions(x.pixels,s.pixel_id,'No Pixel (required for booking and lead campaigns)');$('metaAssetsWarnings').textContent=(x.warnings||[]).join(' ');$('metaAssetsWarnings').classList.toggle('hidden',!(x.warnings||[]).length)}
 function dailyWithinBudget(total,days){return Math.min(Math.floor(Number(total||0)*100/Math.max(1,Number(days)||1))/100,70).toFixed(2)}
