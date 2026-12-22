@@ -4265,7 +4265,7 @@ def meta_manual_comment_reply(tenant_id: str, action_id: str, body: MetaManualCo
     if not reply or '\0' in reply:
         raise HTTPException(422, 'Enter a reply')
     with connect() as db:
-        comment = qrow(db, '''SELECT a.*,s.granted_scopes FROM meta_comment_actions a
+        comment = qrow(db, '''SELECT a.*,s.granted_scopes,s.page_id AS connected_page_id FROM meta_comment_actions a
             JOIN meta_connection_state s ON s.tenant_id=a.tenant_id
             JOIN provider_resource_bindings b ON b.tenant_id=a.tenant_id
               AND b.provider='meta' AND b.resource_id=a.asset_id
@@ -4295,10 +4295,18 @@ def meta_manual_comment_reply(tenant_id: str, action_id: str, body: MetaManualCo
 
     status, remote_id = 'unknown', ''
     try:
+        page_id = comment['connected_page_id']
+        if not re.fullmatch(r'[0-9]{1,30}', page_id or ''):
+            raise MetaAPIError('missing_permission')
         if facebook:
-            page, token = meta_page_context(token, comment['asset_id'])
-            if not token or page['id'] != comment['asset_id']:
+            page, token = meta_page_context(token, page_id)
+        else:
+            page = meta_graph('GET', page_id, token, {'fields': 'id,access_token,instagram_business_account{id}'})
+            if (page.get('instagram_business_account') or {}).get('id') != comment['asset_id']:
                 raise MetaAPIError('missing_permission')
+            token = page.get('access_token')
+        if not token or page.get('id') != page_id:
+            raise MetaAPIError('missing_permission')
     except MetaAPIError:
         # The request never reached the reply endpoint.
         status = 'failed'
