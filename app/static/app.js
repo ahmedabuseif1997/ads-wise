@@ -517,7 +517,7 @@ function renderMessengerPanel() {
   loadInbox();
 }
 
-function accountsV4(){accountsV3();const d=state.workspace,c=d.integrations?.meta||{status:'not_connected'},panel=$('viewContent').querySelector('.panel'),heading=[...panel.querySelectorAll('h4')].find(x=>x.textContent==='Meta Ads'),row=heading?.closest('.provider');if(row){heading.nextElementSibling.textContent=c.status==='connected'?`${c.account_name||'Meta Ads'} · ${c.customer_id}`:c.status==='authorized'?'Meta authorized. Choose the ad account, Page, Instagram account and Pixel for this workspace.':c.status==='reauth_required'?'Meta authorization expired or was revoked. Reconnect to continue.':'Connect Facebook and Instagram advertising through official Meta authorization.';const b=row.querySelector('.badge');b.textContent={connected:'Connected',authorized:'Assets required',reauth_required:'Reconnect required'}[c.status]||'Not connected';b.className=`badge ${c.status==='connected'?'approved':c.status==='not_connected'?'':'pending'}`;const actions=row.nextElementSibling;if(actions?.classList.contains('line-actions'))actions.innerHTML=`${btn(c.status==='not_connected'?'Connect Meta Ads':'Reconnect Meta Ads','meta-connect','primary')}${(c.status==='authorized'||c.status==='connected')&&metaIsOwner()?btn('Choose Meta assets','meta-assets','secondary'):''}${c.status!=='not_connected'?btn('Disconnect','meta-disconnect','danger','style="margin-left:auto"'):''}`}$('viewContent').insertAdjacentHTML('beforeend',metaPanel());renderMessengerPanel();if(c.status!=='not_connected'&&state.metaHealth?.tenant!==state.tenant&&!state.metaHealthLoading){state.metaHealthLoading=true;loadMetaHealth(false).finally(()=>{state.metaHealthLoading=false})}}
+function accountsV4(){accountsV3();const d=state.workspace,c=d.integrations?.meta||{status:'not_connected'},panel=$('viewContent').querySelector('.panel'),heading=[...panel.querySelectorAll('h4')].find(x=>x.textContent==='Meta Ads'),row=heading?.closest('.provider');if(row){heading.nextElementSibling.textContent=c.status==='connected'?`${c.account_name||'Meta Ads'} · ${c.customer_id}`:c.status==='authorized'?'Meta authorized. Choose the ad account, Page, Instagram account and Pixel for this workspace.':c.status==='reauth_required'?'Meta authorization expired or was revoked. Reconnect to continue.':'Connect Facebook and Instagram advertising through official Meta authorization.';const b=row.querySelector('.badge');b.textContent={connected:'Connected',authorized:'Assets required',reauth_required:'Reconnect required'}[c.status]||'Not connected';b.className=`badge ${c.status==='connected'?'approved':c.status==='not_connected'?'':'pending'}`;const actions=row.nextElementSibling;if(actions?.classList.contains('line-actions'))actions.innerHTML=`${btn(c.status==='not_connected'?'Connect Meta Ads':'Reconnect Meta Ads','meta-connect','primary')}${(c.status==='authorized'||c.status==='connected')&&metaIsOwner()?btn('Choose Meta assets','meta-assets','secondary'):''}${c.status!=='not_connected'?btn('Disconnect','meta-disconnect','danger','style="margin-left:auto"'):''}`}$('viewContent').insertAdjacentHTML('beforeend',metaPanel());renderMessengerPanel();renderMetaSocialPanel();if(c.status!=='not_connected'&&state.metaHealth?.tenant!==state.tenant&&!state.metaHealthLoading){state.metaHealthLoading=true;loadMetaHealth(false).finally(()=>{state.metaHealthLoading=false})}}
 function metaOptions(items,selected,placeholder){return `${placeholder?`<option value="">${esc(placeholder)}</option>`:''}${items.map(i=>`<option value="${esc(i.id)}" ${i.id===selected?'selected':''} ${i.available===false?'disabled':''}>${esc(i.name||(i.username?'@'+i.username:i.id))} · ${esc(i.id)}${i.currency?` · ${esc(i.currency)}`:''}${i.status_label&&i.status_label!=='Active'?` (${esc(i.status_label)})`:''}${i.available===false?` — ${esc(i.unavailable_reason)}`:''}</option>`).join('')}`}
 async function openMetaAssets(adAccount=''){const x=await req(`${metaBase()}/assets${adAccount?`?ad_account_id=${encodeURIComponent(adAccount)}`:''}`),f=$('metaAssetsForm'),s=x.selected||{};state.metaAssets=x;f.elements.ad_account_id.innerHTML=metaOptions(x.ad_accounts,x.ad_account_id,x.ad_account_id?'':'Choose an ad account');f.elements.page_id.innerHTML=metaOptions(x.pages,s.page_id,'No Page yet (required before launching)');f.elements.instagram_account_id.innerHTML=metaOptions(x.instagram_accounts,s.instagram_account_id,'No Instagram account');f.elements.pixel_id.innerHTML=metaOptions(x.pixels,s.pixel_id,'No Pixel (required for booking and lead campaigns)');$('metaAssetsWarnings').textContent=(x.warnings||[]).join(' ');$('metaAssetsWarnings').classList.toggle('hidden',!(x.warnings||[]).length)}
 function dailyWithinBudget(total,days){return Math.min(Math.floor(Number(total||0)*100/Math.max(1,Number(days)||1))/100,70).toFixed(2)}
@@ -529,3 +529,95 @@ async function metaAction(act,id){if(act==='close-meta-assets'){$('metaAssetsDia
 $('metaAssetsForm').elements.ad_account_id.addEventListener('change',ev=>{if(ev.target.value)openMetaAssets(ev.target.value).catch(e=>toast(e.message,true))});
 $('metaAssetsForm').addEventListener('submit',async ev=>{ev.preventDefault();const f=new FormData(ev.currentTarget),body={ad_account_id:f.get('ad_account_id')||'',page_id:f.get('page_id')||'',instagram_account_id:f.get('instagram_account_id')||'',pixel_id:f.get('pixel_id')||''};if(!body.ad_account_id){toast('Choose an ad account.',true);return}try{await req(`${metaBase()}/assets`,'POST',body);$('metaAssetsDialog').close();state.metaHealth=null;await loadTenant(state.tenant);toast('Meta assets verified and saved for this workspace only.')}catch(e){toast(e.message,true)}});
 if('serviceWorker'in navigator)addEventListener('load',()=>navigator.serviceWorker.register('/service-worker.js').catch(()=>{}));init();
+
+
+// Organic social review features use the workspace session and explicit owner actions.
+function renderMetaSocialPanel() {
+  const tenant = state.tenant;
+  if (!state.workspace.meta_social_enabled || !metaCanRequest()) return;
+  const panel = document.createElement('section');
+  panel.className = 'panel panel-pad';
+  panel.style.marginTop = '20px';
+  panel.innerHTML = '<h3>Social inbox, content and leads</h3><button type="button" class="secondary" data-social-refresh>Load social workspace</button><p role="status" class="sub"></p><div data-social-content></div>';
+  $('viewContent').append(panel);
+  const base = `/api/workspaces/${encodeURIComponent(tenant)}/integrations/meta/social`;
+  const msg = panel.querySelector('[role="status"]');
+  const content = panel.querySelector('[data-social-content]');
+  const active = () => panel.isConnected && tenantReady(tenant) && state.view === 'accounts';
+  const owner = metaIsOwner();
+  const path = value => encodeURIComponent(value);
+  const uuid = () => crypto.randomUUID();
+  const replyForm = (action, identifier, channel) => owner
+    ? `<form data-social-action="${action}" data-id="${esc(identifier)}" data-channel="${esc(channel)}"><label>Reply <textarea name="text" required maxlength="1000"></textarea></label><button type="submit" class="secondary">Send reply</button></form>` : '';
+  async function load() {
+    msg.textContent = 'Loading social workspace…';
+    try {
+      const data = await req(base);
+      if (!active()) return;
+      const channels = Object.keys(data.channels);
+      const publishChannels = channels.filter(c => c !== 'whatsapp');
+      const options = publishChannels.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+      const latest = new Map();
+      for (const message of data.messages) {
+        const key = `${message.channel}:${message.contact_id}`;
+        if (!latest.has(key)) latest.set(key, message);
+      }
+      content.innerHTML = `
+        <h4>Connected channels</h4><p>${channels.map(esc).join(', ') || 'Connect a Page or Instagram account first.'}</p>
+        ${owner ? `<details><summary>Connect WhatsApp phone</summary><form data-social-action="whatsapp"><label>WhatsApp Business Account ID <input name="business_account_id" required pattern="[0-9]+"></label><label>Phone number ID <input name="phone_number_id" required pattern="[0-9]+"></label><button type="submit" class="secondary">Verify and connect</button></form></details>` : ''}
+        <h4>Unified messages</h4>
+        ${[...latest.values()].map(m => `<details><summary>${esc(m.channel)} · ${esc(m.contact_id)} · ${esc(m.body.slice(0,100))}</summary><p>${esc(m.occurred_at)}</p>${data.messages.filter(x=>x.channel===m.channel&&x.contact_id===m.contact_id).slice().reverse().map(x=>`<p>${esc(x.body)}</p>`).join('')}${replyForm('message',m.contact_id,m.channel)}</details>`).join('') || '<p>No incoming messages.</p>'}
+        <h4>Comments</h4>
+        ${data.comments.map(c=>`<div class="notice"><b>${esc(c.asset_type)} · ${esc(c.status)}</b><p>${esc(c.comment_text)}</p>${c.status==='awaiting_human'?replyForm('comment',c.id,c.asset_type):''}</div>`).join('') || '<p>No comments received.</p>'}
+        <h4>Schedule a post</h4>
+        ${owner && options ? `<form data-social-action="post"><label>Channel <select name="channel">${options}</select></label><label>Caption <textarea name="text" required maxlength="2200"></textarea></label><label>Public HTTPS image URL (required for Instagram) <input name="image_url" type="url"></label><label>Publish at (local time) <input name="due_at" type="datetime-local" required></label><button type="submit" class="primary">Approve and schedule</button></form>` : ''}
+        ${data.actions.filter(a=>a.kind==='post').map(a=>`<div class="line-actions"><span>${esc(a.channel)} · ${esc(a.due_at)} · ${esc(a.status)}</span>${owner&&a.status==='queued'? `<button class="secondary" data-social-button="publish" data-id="${esc(a.id)}">Publish if due</button><button class="secondary" data-social-button="cancel" data-id="${esc(a.id)}">Cancel</button>`:''}</div>`).join('')}
+        <h4>Automation</h4>
+        ${owner ? `<form data-social-action="automation"><label><input type="checkbox" name="automatic_leads" ${data.automation.automatic_leads?'checked':''}> Automatically import new leads</label><label>Exact routine comment match <input name="comment_match" maxlength="200" value="${esc(data.automation.comment_match)}"></label><label>Approved automatic reply <textarea name="comment_reply" maxlength="1000">${esc(data.automation.comment_reply)}</textarea></label><button type="submit" class="secondary">Save automation rules</button></form>` : ''}
+        <h4>Lead inbox / CRM</h4>
+        ${data.leads.map(l=>`<details><summary>${esc(l.lead_id)} · ${esc(l.status)}</summary><p>${esc(l.received_at)}</p>${l.fields.map(f=>`<p>${esc(f.name)}: ${esc((f.values||[]).join(', '))}</p>`).join('')}${owner&&l.status==='pending'?`<button data-social-button="import" data-id="${esc(l.lead_id)}" class="secondary">Import lead</button>`:''}</details>`).join('') || '<p>No Lead Ads submissions received.</p>'}
+      `;
+      msg.textContent = 'Social workspace loaded.';
+    } catch (error) {
+      if (active()) msg.textContent = error.message;
+    }
+  }
+  panel.querySelector('[data-social-refresh]').addEventListener('click', load);
+  content.addEventListener('submit', async event => {
+    const form = event.target;
+    if (!form.dataset.socialAction || !active() || !owner) return;
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(form));
+    const action = form.dataset.socialAction;
+    let suffix, body;
+    if (action === 'whatsapp') {
+      suffix = '/whatsapp'; body = values;
+    } else if (action === 'automation') {
+      suffix = '/automation'; body = {...values, automatic_leads: !!values.automatic_leads};
+      if (!window.confirm('Approve these automation rules for new events?')) return;
+    } else if (action === 'post') {
+      suffix = '/posts'; body = {...values, request_id: uuid(), due_at: new Date(values.due_at).toISOString()};
+      if (!window.confirm('Approve this post for publication at the selected time?')) return;
+    } else {
+      suffix = action === 'message' ? `/messages/${path(form.dataset.channel)}/${path(form.dataset.id)}/reply` : `/comments/${path(form.dataset.id)}/reply`;
+      body = {request_id: uuid(), text: values.text};
+      if (!window.confirm('Send this reply to Meta?')) return;
+    }
+    const button = form.querySelector('button[type="submit"]');
+    button.disabled = true;
+    try { const result = await req(base+suffix,'POST',body); toast(result.status || 'Saved'); if(active()) await load(); }
+    catch(error) { if(active()) msg.textContent = error.message; }
+    finally { button.disabled = false; }
+  });
+  content.addEventListener('click', async event => {
+    const button = event.target.closest('[data-social-button]');
+    if (!button || !active() || !owner) return;
+    const action = button.dataset.socialButton, id = path(button.dataset.id);
+    if (action === 'publish' && !window.confirm('Publish this approved post if due?')) return;
+    const suffix = action==='import' ? `/leads/${id}/import` : `/posts/${id}/${action}`;
+    button.disabled = true;
+    try { const result = await req(base+suffix,'POST'); toast(result.status || 'Saved'); if(active()) await load(); }
+    catch(error) { if(active()) msg.textContent = error.message; }
+    finally { button.disabled = false; }
+  });
+}
