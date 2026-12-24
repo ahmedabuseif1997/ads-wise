@@ -1,0 +1,26 @@
+name: Meta social queue
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: meta-social-queue
+  cancel-in-progress: false
+jobs:
+  process:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Process one approved social operation
+        env:
+          SOCIAL_SECRET: ${{ secrets.META_SOCIAL_SCHEDULE_SECRET }}
+        run: |
+          if [ -z "$SOCIAL_SECRET" ]; then
+            echo "Social queue is not configured."
+            exit 0
+          fi
+          curl --fail --silent --show-error --max-time 110 \
+            --request POST \
+            --header "Authorization: Bearer $SOCIAL_SECRET" \
+            https://ads-wise.com/api/internal/meta/social-publish
