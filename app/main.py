@@ -392,6 +392,7 @@ def init_db():
           updated_by TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
           FOREIGN KEY(tenant_id) REFERENCES tenants(id));
         ''')
+        meta_social.initialize(db)
         if db.postgres:
             db.execute('ALTER TABLE tenant_settings ADD COLUMN IF NOT EXISTS tenant_paused INTEGER NOT NULL DEFAULT 0')
             db.execute('ALTER TABLE tenant_settings ADD COLUMN IF NOT EXISTS ai_paused INTEGER NOT NULL DEFAULT 0')
@@ -2998,6 +2999,7 @@ def workspace(tenant_id: str, include_heatmap: bool = True, user=Depends(tenant_
                             if latest_analysis else None,
             'meta':meta_workspace_summary(tenant_id, meta_connection_row, meta_snapshot),
             'messenger_enabled':user['role'] in ('owner', 'manager') and meta_messenger_enabled(tenant_id),
+            'meta_social_enabled':user['role'] in ('owner', 'manager') and meta_social.enabled(tenant_id),
             'live_metrics_available':bool(google_snapshot or meta_snapshot or tiktok_snapshot),
             'current_role':user['role'], 'members':members}
 
@@ -3543,7 +3545,8 @@ def meta_store_authorization(tenant_id: str, access_token: str, summary: dict) -
         if not same_user:
             # A different Meta user must re-select Page, Instagram and Pixel from its own assets.
             db.execute("DELETE FROM provider_resource_bindings WHERE tenant_id=? AND provider='meta' "
-                       "AND resource_type IN ('page','instagram_account','pixel')", (tenant_id,))
+                       "AND resource_type IN ('page','instagram_account','pixel','whatsapp_phone')", (tenant_id,))
+            meta_social.cancel_pending(db, tenant_id)
             db.execute("UPDATE meta_connection_state SET page_id='',page_name='',instagram_id='',"
                        "instagram_username='',pixel_id='',pixel_name='' WHERE tenant_id=?", (tenant_id,))
     return {'previous_ad_account': existing['customer_id'] if existing else '', 'same_user': same_user}
@@ -3967,6 +3970,7 @@ async def meta_webhook_receive(request: Request):
     except (TypeError, ValueError) as exc:
         raise HTTPException(400, 'Invalid Meta webhook payload') from exc
     object_type = str(body.get('object') or '') if isinstance(body, dict) else ''
+    meta_social.ingest_webhook(body)
     accepted = duplicates = ignored = 0
     for entry in body.get('entry', []) if isinstance(body, dict) else []:
         if not isinstance(entry, dict):
@@ -5623,6 +5627,7 @@ def disconnect_provider(tenant_id: str, provider: Literal['meta', 'tiktok'], use
         if provider == 'meta':
             # The encrypted token and verified asset selections are removed; nothing is reused later.
             db.execute('DELETE FROM meta_connection_state WHERE tenant_id=?', (tenant_id,))
+            meta_social.cancel_pending(db, tenant_id)
             db.execute("UPDATE meta_change_requests SET status='cancelled',updated_at=? "
                        "WHERE tenant_id=? AND status IN ('awaiting_owner','seed_failed')", (utcnow(), tenant_id))
         audit(db, user['user_id'], tenant_id, f'integration.{provider}_disconnected', {})
@@ -6993,3 +6998,9 @@ async def agent_plan(tenant_id: str, body: AgentBody, user=Depends(tenant_editor
         audit(db,user['user_id'],tenant_id,'agent.plan_generated',{'provider':body.provider,'mode':label,
                                                                    'budget_aed':body.budget_aed})
     return {'plan':plan, 'mode':label,'published':False,'ad_spend_aed':'0.00'}
+
+
+
+# Organic social routes are disabled unless a separate test workspace is explicitly enabled.
+from . import meta_social
+app.include_router(meta_social.router)
