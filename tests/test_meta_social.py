@@ -1,0 +1,69 @@
+"""Offline regression checks for opt-in social operations."""
+from datetime import datetime, timedelta, timezone
+import tempfile
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+from fastapi import HTTPException
+
+from app import main as core, meta_social as social
+
+
+class SocialTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.stack = __import__('contextlib').ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.object(core, 'DB_PATH', Path(self.tmp.name) / 'test.db'))
+        self.stack.enter_context(patch.object(core, 'DATABASE_URL', ''))
+        self.stack.enter_context(patch.dict('os.environ', {'ADMIN_EMAIL': 'test@example.invalid', 'ADMIN_PASSWORD': 'test-password-123456'}))
+        core.init_db()
+        with core.connect() as db:
+            member = core.qrow(db, 'SELECT tenant_id,user_id FROM memberships')
+        self.tenant = member['tenant_id']
+        self.user = {'user_id': member['user_id'], 'role': 'owner'}
+        self.stack.enter_context(patch.dict('os.environ', {'META_SOCIAL_TEST_WORKSPACES': self.tenant, 'META_REFRESH_SCHEDULE_TENANT': 'other'}))
+        self.stack.enter_context(patch.object(core, 'meta_state', return_value={'page_id': '123', 'instagram_id': '456'}))
+        self.stack.enter_context(patch.object(core, 'meta_owned_binding', return_value=True))
+        self.stack.enter_context(patch.object(core, 'meta_guard'))
+        with core.connect() as db:
+            core.bind_provider_resource_or_409(db, self.tenant, 'meta', 'page', '123')
+
+    def test_guarded_refresh_workspace_excluded(self):
+        with patch.dict('os.environ', {'META_REFRESH_SCHEDULE_TENANT': self.tenant}):
+            self.assertFalse(social.enabled(self.tenant))
+            with self.assertRaises(HTTPException):
+                social.require_enabled(self.tenant)
+
+    def test_message_deduplication_and_expiration(self):
+        timestamp = int(datetime.now(timezone.utc).timestamp() * 1000)
+        body = {'object': 'page', 'entry': [{'id': '123', 'messaging': [
+            {'sender': {'id': '789'}, 'recipient': {'id': '123'},
+             'timestamp': timestamp, 'message': {'mid': 'message1', 'text': 'hello'}}]}]}
+        social.ingest_webhook(body)
+        social.ingest_webhook(body)
+        with core.connect() as db:
+            rows = core.qrows(db, 'SELECT * FROM meta_social_messages')
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['tenant_id'], self.tenant)
+        with patch.object(social, 'post_action', return_value='remote') as send:
+            reply = social.Reply(request_id='11111111-1111-4111-8111-111111111111', text='hello')
+            self.assertEqual(social.reply_message(self.tenant, 'facebook', '789', reply, self.user)['status'], 'sent')
+            self.assertEqual(social.reply_message(self.tenant, 'facebook', '789', reply, self.user)['status'], 'sent')
+            send.assert_called_once()
+
+    def test_future_post_not_sent_and_cancelled(self):
+        post = social.Post(request_id='22222222-2222-4222-8222-222222222222', channel='facebook',
+                           text='Test', due_at=datetime.now(timezone.utc) + timedelta(hours=1))
+        social.schedule_post(self.tenant, post, self.user)
+        with patch.object(social, 'post_action') as send:
+            with self.assertRaises(HTTPException):
+                social.publish_post(self.tenant, post.request_id, self.user)
+            social.cancel_post(self.tenant, post.request_id, self.user)
+            self.assertEqual(social.publish_post(self.tenant, post.request_id, self.user)['status'], 'cancelled')
+            send.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()
