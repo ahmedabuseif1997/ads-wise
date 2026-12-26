@@ -5,6 +5,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
+import httpx
 from fastapi import HTTPException
 
 from app import main as core, meta_social as social
@@ -46,6 +47,25 @@ class SocialTests(unittest.TestCase):
             with patch.dict('os.environ', {'META_REFRESH_SCHEDULE_TENANT': self.tenant}):
                 url = core.meta_oauth_start(self.tenant, self.user)['authorization_url']
                 self.assertEqual(parse_qs(urlparse(url).query)['config_id'], ['default-config'])
+
+    def test_ads_mcp_requires_explicit_scope_and_only_discovers_tools(self):
+        with patch.object(core, 'meta_ready_connection', return_value={'customer_id': 'act_123'}), \
+             patch.object(social.httpx, 'post') as post:
+            with self.assertRaises(HTTPException) as error:
+                social.ads_mcp_test(self.tenant, self.user)
+            self.assertEqual(error.exception.status_code, 409)
+            post.assert_not_called()
+            with patch.object(core, 'meta_state', return_value={'granted_scopes': '["ads_mcp_management", "ads_read"]'}), \
+                 patch.object(core, 'meta_access_token', return_value='test-token'), \
+                 patch.object(core, 'meta_rate_acquire', return_value=('test', 'connection')):
+                post.return_value = httpx.Response(200, json={'jsonrpc': '2.0', 'id': 1,
+                    'result': {'tools': [{'name': 'ads_get_ad_accounts'}]}})
+                result = social.ads_mcp_test(self.tenant, self.user)
+                self.assertEqual(result['status'], 'connected')
+                self.assertEqual(result['tool_count'], 1)
+                self.assertEqual(post.call_args.args, ('https://mcp.facebook.com/ads',))
+                self.assertEqual(post.call_args.kwargs['json']['method'], 'tools/list')
+                post.assert_called_once()
 
     def test_message_deduplication_and_expiration(self):
         timestamp = int(datetime.now(timezone.utc).timestamp() * 1000)
