@@ -66,6 +66,14 @@ class SocialTests(unittest.TestCase):
                 self.assertEqual(post.call_args.args, ('https://mcp.facebook.com/ads',))
                 self.assertEqual(post.call_args.kwargs['json']['method'], 'tools/list')
                 post.assert_called_once()
+                post.reset_mock()
+                post.return_value = httpx.Response(200, json={'jsonrpc': '2.0', 'id': 1,
+                    'result': {'content': [{'type': 'text', 'text': '{"id":"123","name":"Test"}'}]}})
+                result = social.ads_mcp_test(self.tenant, self.user, read_account=True)
+                self.assertEqual(result['status'], 'account_verified')
+                self.assertEqual(post.call_args.kwargs['json']['params'], {'name': 'ads_get_ad_entities',
+                    'arguments': {'ad_account_id': '123', 'level': 'ad_account', 'fields': ['id', 'name']}})
+                post.assert_called_once()
 
     def test_message_deduplication_and_expiration(self):
         timestamp = int(datetime.now(timezone.utc).timestamp() * 1000)
