@@ -532,6 +532,23 @@ if('serviceWorker'in navigator)addEventListener('load',()=>navigator.serviceWork
 
 
 // Organic social review features use the workspace session and explicit owner actions.
+function confirmSocialAction(message) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'dialog';
+  dialog.innerHTML = '<form method="dialog"><div class="dialog-head"><div><span class="eyebrow">META SOCIAL</span><h2 id="socialConfirmTitle">Confirm social action</h2><p></p></div></div><div class="dialog-actions"><button class="secondary" value="cancel" autofocus>Cancel</button><button class="primary" value="confirm">Confirm</button></div></form>';
+  dialog.setAttribute('aria-labelledby', 'socialConfirmTitle');
+  dialog.querySelector('p').textContent = message;
+  document.body.append(dialog);
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => {
+      const approved = dialog.returnValue === 'confirm';
+      dialog.remove();
+      resolve(approved);
+    }, {once: true});
+    dialog.showModal();
+  });
+}
+
 function renderMetaSocialPanel() {
   const tenant = state.tenant;
   if (!state.workspace.meta_social_enabled || !metaCanRequest()) return;
@@ -589,34 +606,46 @@ function renderMetaSocialPanel() {
     event.preventDefault();
     const values = Object.fromEntries(new FormData(form));
     const action = form.dataset.socialAction;
-    let suffix, body;
+    let suffix, body, confirmation;
     if (action === 'whatsapp') {
       suffix = '/whatsapp'; body = values;
     } else if (action === 'automation') {
       suffix = '/automation'; body = {...values, automatic_leads: !!values.automatic_leads};
-      if (!window.confirm('Approve these automation rules for new events?')) return;
+      confirmation = 'Approve these automation rules for new events?';
     } else if (action === 'post') {
       suffix = '/posts'; body = {...values, request_id: uuid(), due_at: new Date(values.due_at).toISOString()};
-      if (!window.confirm('Approve this post for publication at the selected time?')) return;
+      confirmation = 'Approve this post for publication at the selected time?';
     } else {
       suffix = action === 'message' ? `/messages/${path(form.dataset.channel)}/${path(form.dataset.id)}/reply` : `/comments/${path(form.dataset.id)}/reply`;
       body = {request_id: uuid(), text: values.text};
-      if (!window.confirm('Send this reply to Meta?')) return;
+      confirmation = 'Send this reply to Meta?';
     }
     const button = form.querySelector('button[type="submit"]');
+    if (button.disabled) return;
     button.disabled = true;
-    try { const result = await req(base+suffix,'POST',body); toast(result.status || 'Saved'); if(active()) await load(); }
+    try {
+      if (confirmation && !await confirmSocialAction(confirmation)) return;
+      if (!active() || !form.isConnected) return;
+      const result = await req(base+suffix,'POST',body);
+      toast(result.status || 'Saved');
+      if(active()) await load();
+    }
     catch(error) { if(active()) msg.textContent = error.message; }
     finally { button.disabled = false; }
   });
   content.addEventListener('click', async event => {
     const button = event.target.closest('[data-social-button]');
-    if (!button || !active() || !owner) return;
+    if (!button || button.disabled || !active() || !owner) return;
     const action = button.dataset.socialButton, id = path(button.dataset.id);
-    if (action === 'publish' && !window.confirm('Publish this approved post if due?')) return;
     const suffix = action==='import' ? `/leads/${id}/import` : `/posts/${id}/${action}`;
     button.disabled = true;
-    try { const result = await req(base+suffix,'POST'); toast(result.status || 'Saved'); if(active()) await load(); }
+    try {
+      if (action === 'publish' && !await confirmSocialAction('Publish this approved post if due?')) return;
+      if (!active() || !button.isConnected) return;
+      const result = await req(base+suffix,'POST');
+      toast(result.status || 'Saved');
+      if(active()) await load();
+    }
     catch(error) { if(active()) msg.textContent = error.message; }
     finally { button.disabled = false; }
   });
