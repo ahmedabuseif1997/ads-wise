@@ -264,8 +264,8 @@ def dashboard(tenant_id: str, user=Depends(core.tenant_member)):
 
 
 @router.post(BASE + '/ads-mcp/test')
-def ads_mcp_test(tenant_id: str, user=Depends(core.tenant_writer)):
-    """Discover capabilities on Meta's official MCP server using the workspace token."""
+def ads_mcp_test(tenant_id: str, user=Depends(core.tenant_writer), read_account: bool = False):
+    """Discover capabilities or read the selected account using the workspace token."""
     require_enabled(tenant_id)
     connection = core.meta_ready_connection(tenant_id)
     if not core.meta_owned_binding(tenant_id, 'ad_account', connection['customer_id']):
@@ -275,6 +275,15 @@ def ads_mcp_test(tenant_id: str, user=Depends(core.tenant_writer)):
         raise HTTPException(409, 'Reconnect Meta Ads to grant Ads MCP access')
     core.meta_guard(tenant_id)
     token = core.meta_access_token(connection)
+    account_id = str(connection['customer_id']).removeprefix('act_')
+    if not valid_id(account_id):
+        raise HTTPException(409, 'Invalid selected Meta ad account')
+    method = 'tools/call' if read_account else 'tools/list'
+    payload = {'jsonrpc': '2.0', 'method': method, 'id': 1}
+    if read_account:
+        payload['params'] = {'name': 'ads_get_ad_entities', 'arguments': {
+            'ad_account_id': account_id, 'level': 'ad_account', 'fields': ['id', 'name']}}
+    endpoint = f'mcp/{method}'
     started = time.monotonic()
     with core._META_CONCURRENCY:
         try:
@@ -285,10 +294,10 @@ def ads_mcp_test(tenant_id: str, user=Depends(core.tenant_writer)):
             response = httpx.post('https://mcp.facebook.com/ads',
                                   headers={'Authorization': f'Bearer {token}',
                                            'Accept': 'application/json, text/event-stream'},
-                                  json={'jsonrpc': '2.0', 'method': 'tools/list', 'id': 1},
+                                  json=payload,
                                   timeout=25, follow_redirects=False)
         except httpx.HTTPError as exc:
-            core.meta_request_log(tenant_id, connection_ref, 'POST', 'mcp/tools/list', {}, 1,
+            core.meta_request_log(tenant_id, connection_ref, 'POST', endpoint, {}, 1,
                                   'failure', 0, 'network', 0, int((time.monotonic() - started) * 1000), {})
             core.meta_circuit_record(scope, tenant_id, True)
             raise HTTPException(502, 'Meta Ads MCP connection failed') from exc
@@ -310,18 +319,25 @@ def ads_mcp_test(tenant_id: str, user=Depends(core.tenant_writer)):
     tools = result.get('tools') if isinstance(result, dict) else None
     names = [item['name'] for item in tools if isinstance(item, dict) and
              isinstance(item.get('name'), str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', item['name'])] if isinstance(tools, list) else []
-    success = response.is_success and bool(names) and not data.get('error')
-    core.meta_request_log(tenant_id, connection_ref, 'POST', 'mcp/tools/list', {}, 1,
+    account_verified = (read_account and isinstance(result, dict) and not result.get('isError') and
+                        bool(re.search(r'(?<!\d)' + re.escape(account_id) + r'(?!\d)',
+                                       json.dumps(result))))
+    success = response.is_success and (account_verified if read_account else bool(names)) and not data.get('error')
+    core.meta_request_log(tenant_id, connection_ref, 'POST', endpoint, {}, 1,
                           'success' if success else 'failure', response.status_code,
                           '' if success else 'mcp_error', 0, int((time.monotonic() - started) * 1000),
                           core.meta_usage_snapshot(response.headers))
     core.meta_circuit_record(scope, tenant_id, not success, response.status_code == 429)
     with core.connect() as db:
         core.audit(db, user['user_id'], tenant_id, 'meta.ads_mcp.test',
-                   {'success': success, 'http_status': response.status_code, 'tool_count': len(names)})
+                   {'success': success, 'http_status': response.status_code, 'tool_count': len(names),
+                    'read_account': read_account})
     if not success:
         status = 429 if response.status_code == 429 else 502
-        raise HTTPException(status, f'Meta Ads MCP did not return tools (HTTP {response.status_code})')
+        operation = 'verify the selected account' if read_account else 'return tools'
+        raise HTTPException(status, f'Meta Ads MCP did not {operation} (HTTP {response.status_code})')
+    if read_account:
+        return {'status': 'account_verified', 'account_id': connection['customer_id']}
     return {'status': 'connected', 'tool_count': len(names), 'tools': sorted(set(names))}
 
 
