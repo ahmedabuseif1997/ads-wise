@@ -4,6 +4,7 @@ import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
 from fastapi import HTTPException
 
 from app import main as core, meta_social as social
@@ -35,6 +36,16 @@ class SocialTests(unittest.TestCase):
             self.assertFalse(social.enabled(self.tenant))
             with self.assertRaises(HTTPException):
                 social.require_enabled(self.tenant)
+
+    def test_social_login_config_is_workspace_scoped(self):
+        with patch.dict('os.environ', {'META_SOCIAL_LOGIN_CONFIG_ID': 'social-test-config'}), \
+             patch.object(core, 'META_LOGIN_CONFIG_ID', 'default-config'), \
+             patch.object(core, 'meta_configured', return_value=True):
+            url = core.meta_oauth_start(self.tenant, self.user)['authorization_url']
+            self.assertEqual(parse_qs(urlparse(url).query)['config_id'], ['social-test-config'])
+            with patch.dict('os.environ', {'META_REFRESH_SCHEDULE_TENANT': self.tenant}):
+                url = core.meta_oauth_start(self.tenant, self.user)['authorization_url']
+                self.assertEqual(parse_qs(urlparse(url).query)['config_id'], ['default-config'])
 
     def test_message_deduplication_and_expiration(self):
         timestamp = int(datetime.now(timezone.utc).timestamp() * 1000)
