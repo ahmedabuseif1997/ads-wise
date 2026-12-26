@@ -562,6 +562,24 @@ function renderMetaSocialPanel() {
   const content = panel.querySelector('[data-social-content]');
   const active = () => panel.isConnected && tenantReady(tenant) && state.view === 'accounts';
   const owner = metaIsOwner();
+  if (owner) {
+    const mcp = document.createElement('div');
+    mcp.innerHTML = '<h4>Meta Ads MCP</h4><p>Test access to the official Meta MCP tool directory.</p><button type="button" class="secondary">Test Ads MCP connection</button><p role="status" class="sub"></p>';
+    panel.append(mcp);
+    const button = mcp.querySelector('button');
+    const status = mcp.querySelector('[role="status"]');
+    button.addEventListener('click', async () => {
+      if (!active() || button.disabled) return;
+      button.disabled = true;
+      status.textContent = 'Connecting to Meta Ads MCP…';
+      try {
+        const result = await req(base + '/ads-mcp/test', 'POST');
+        if (active()) status.textContent = `Connected. ${result.tool_count} tools available.`;
+      } catch (error) {
+        if (active()) status.textContent = error.message;
+      } finally { button.disabled = false; }
+    });
+  }
   const path = value => encodeURIComponent(value);
   const uuid = () => crypto.randomUUID();
   const replyForm = (action, identifier, channel) => owner

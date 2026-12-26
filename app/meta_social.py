@@ -4,9 +4,11 @@ import hmac
 import json
 import os
 import re
+import time
 from typing import Literal
 from urllib.parse import urlparse
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
@@ -259,6 +261,68 @@ def dashboard(tenant_id: str, user=Depends(core.tenant_member)):
     actions = [row for row in actions if selected.get(row['channel']) == row['asset_id']]
     return {'channels': selected, 'messages': sorted(messages, key=lambda x: x['occurred_at'], reverse=True),
             'comments': comments, 'leads': leads, 'actions': actions, 'automation': config}
+
+
+@router.post(BASE + '/ads-mcp/test')
+def ads_mcp_test(tenant_id: str, user=Depends(core.tenant_writer)):
+    """Discover capabilities on Meta's official MCP server using the workspace token."""
+    require_enabled(tenant_id)
+    connection = core.meta_ready_connection(tenant_id)
+    if not core.meta_owned_binding(tenant_id, 'ad_account', connection['customer_id']):
+        raise HTTPException(409, 'Verify the selected Meta ad account first')
+    granted = set(json.loads(core.meta_state(tenant_id).get('granted_scopes', '[]')))
+    if 'ads_mcp_management' not in granted or not granted.intersection({'ads_read', 'ads_management'}):
+        raise HTTPException(409, 'Reconnect Meta Ads to grant Ads MCP access')
+    core.meta_guard(tenant_id)
+    token = core.meta_access_token(connection)
+    started = time.monotonic()
+    with core._META_CONCURRENCY:
+        try:
+            scope, connection_ref = core.meta_rate_acquire(tenant_id)
+        except core.MetaAPIError as exc:
+            raise HTTPException(429, exc.user_message()) from exc
+        try:
+            response = httpx.post('https://mcp.facebook.com/ads',
+                                  headers={'Authorization': f'Bearer {token}',
+                                           'Accept': 'application/json, text/event-stream'},
+                                  json={'jsonrpc': '2.0', 'method': 'tools/list', 'id': 1},
+                                  timeout=25, follow_redirects=False)
+        except httpx.HTTPError as exc:
+            core.meta_request_log(tenant_id, connection_ref, 'POST', 'mcp/tools/list', {}, 1,
+                                  'failure', 0, 'network', 0, int((time.monotonic() - started) * 1000), {})
+            core.meta_circuit_record(scope, tenant_id, True)
+            raise HTTPException(502, 'Meta Ads MCP connection failed') from exc
+    core.meta_track_usage(response.headers, tenant_id, 4 if response.status_code == 429 else 0)
+    data = {}
+    try:
+        if 'text/event-stream' in response.headers.get('content-type', ''):
+            for line in response.text.splitlines():
+                if line.startswith('data:'):
+                    event = json.loads(line[5:].strip())
+                    if isinstance(event, dict) and event.get('id') == 1:
+                        data = event
+                        break
+        else:
+            data = response.json()
+    except ValueError:
+        pass
+    result = data.get('result') if isinstance(data, dict) and data.get('id') == 1 else None
+    tools = result.get('tools') if isinstance(result, dict) else None
+    names = [item['name'] for item in tools if isinstance(item, dict) and
+             isinstance(item.get('name'), str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', item['name'])] if isinstance(tools, list) else []
+    success = response.is_success and bool(names) and not data.get('error')
+    core.meta_request_log(tenant_id, connection_ref, 'POST', 'mcp/tools/list', {}, 1,
+                          'success' if success else 'failure', response.status_code,
+                          '' if success else 'mcp_error', 0, int((time.monotonic() - started) * 1000),
+                          core.meta_usage_snapshot(response.headers))
+    core.meta_circuit_record(scope, tenant_id, not success, response.status_code == 429)
+    with core.connect() as db:
+        core.audit(db, user['user_id'], tenant_id, 'meta.ads_mcp.test',
+                   {'success': success, 'http_status': response.status_code, 'tool_count': len(names)})
+    if not success:
+        status = 429 if response.status_code == 429 else 502
+        raise HTTPException(status, f'Meta Ads MCP did not return tools (HTTP {response.status_code})')
+    return {'status': 'connected', 'tool_count': len(names), 'tools': sorted(set(names))}
 
 
 class Automation(BaseModel):
