@@ -370,22 +370,26 @@ def execute(tenant_id, request_id):
             (core.utcnow(), tenant_id, request_id)).rowcount
     if claimed != 1:
         return {'id': request_id, 'status': 'already_claimed'}
-    status, remote = 'unknown', ''
+    status, remote, error = 'unknown', '', ''
     try:
         result = post_action(tenant_id, item)
         if isinstance(result, str) and result:
             status, remote = 'sent', result
     except core.MetaAPIError as exc:
+        error = core.META_ERROR_MESSAGES[exc.kind]
+        if exc.code:
+            error += f' (Meta error {exc.code})'
         if exc.kind not in ('network', 'temporary'):
             status = 'failed'
-    except HTTPException:
+    except HTTPException as exc:
         status = 'failed'
+        error = f'Social action could not be authorized (HTTP {exc.status_code}).'
     finally:
         with core.connect() as db:
             db.execute('UPDATE meta_social_actions SET status=?,remote_id=?,updated_at=? WHERE tenant_id=? AND id=?',
                        (status, remote, core.utcnow(), tenant_id, request_id))
-            core.audit(db, item['created_by'], tenant_id, 'meta.social.delivery', {'action_id': request_id, 'status': status})
-    return {'id': request_id, 'status': status}
+            core.audit(db, item['created_by'], tenant_id, 'meta.social.delivery', {'action_id': request_id, 'status': status, 'error': error})
+    return {'id': request_id, 'status': status, 'error': error}
 
 
 @router.post(BASE + '/messages/{channel}/{contact_id}/reply')

@@ -3600,8 +3600,10 @@ def meta_oauth_start(tenant_id: str, user=Depends(tenant_writer)):
                                      'does not temporarily block the login.')
         audit(db, user['user_id'], tenant_id, 'integration.meta_oauth_started', {})
     state = new_oauth_state(tenant_id, user['user_id'])
+    social_config = os.getenv('META_SOCIAL_LOGIN_CONFIG_ID', '').strip()
+    config_id = social_config if social_config and meta_social.enabled(tenant_id) else META_LOGIN_CONFIG_ID
     params = {'client_id': META_APP_ID, 'redirect_uri': meta_redirect_uri(),
-              'response_type': 'code', 'state': state, 'config_id': META_LOGIN_CONFIG_ID,
+              'response_type': 'code', 'state': state, 'config_id': config_id,
               'override_default_response_type': 'true'}
     return {'authorization_url': f'https://www.facebook.com/{META_GRAPH_VERSION}/dialog/oauth?{urlencode(params)}'}
 

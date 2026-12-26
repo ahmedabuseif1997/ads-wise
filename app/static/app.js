@@ -627,7 +627,7 @@ function renderMetaSocialPanel() {
       if (confirmation && !await confirmSocialAction(confirmation)) return;
       if (!active() || !form.isConnected) return;
       const result = await req(base+suffix,'POST',body);
-      toast(result.status || 'Saved');
+      toast(result.error || result.status || 'Saved', Boolean(result.error));
       if(active()) await load();
     }
     catch(error) { if(active()) msg.textContent = error.message; }
@@ -643,7 +643,7 @@ function renderMetaSocialPanel() {
       if (action === 'publish' && !await confirmSocialAction('Publish this approved post if due?')) return;
       if (!active() || !button.isConnected) return;
       const result = await req(base+suffix,'POST');
-      toast(result.status || 'Saved');
+      toast(result.error || result.status || 'Saved', Boolean(result.error));
       if(active()) await load();
     }
     catch(error) { if(active()) msg.textContent = error.message; }
