@@ -543,6 +543,17 @@ def fils(value) -> int:
         raise HTTPException(422, 'Enter valid AED amount (up to two decimal places)')
 
 
+def begin_budget_transaction(db, tenant_id: str) -> None:
+    """Start a transaction that is the only one allowed to change this workspace's approvals or budget cap.
+
+    SQLite's BEGIN IMMEDIATE already serializes writers. PostgreSQL's BEGIN takes no lock, so the workspace
+    settings row is locked before any total is read; later reads then see every earlier approval.
+    """
+    db.execute('BEGIN IMMEDIATE')
+    if db.postgres:
+        db.execute('SELECT tenant_id FROM tenant_settings WHERE tenant_id=? FOR UPDATE', (tenant_id,))
+
+
 def budget_cap_problem(cap_fils: int, approved_fils: int, campaign_fils: int) -> str:
     """Why approving a campaign would break the workspace's Maximum approved budget, in words owners can act on."""
     if cap_fils <= 0:
@@ -5321,7 +5332,7 @@ def meta_execute_change(tenant_id: str, body: MetaChangeRequestBody, user: dict)
 def meta_execute_publish(tenant_id: str, campaign_id: str, publish: MetaPublishBody, user: dict,
                          access_token: str, connection: dict) -> dict:
     with connect() as db:
-        db.execute('BEGIN IMMEDIATE')
+        begin_budget_transaction(db, tenant_id)
         campaign = qrow(db, 'SELECT * FROM campaigns WHERE tenant_id=? AND id=?', (tenant_id, campaign_id))
         if not campaign:
             raise HTTPException(404, 'Campaign not found')
@@ -6257,7 +6268,7 @@ def submit_campaign(tenant_id: str, campaign_id: str, user=Depends(tenant_editor
 @app.post('/api/workspaces/{tenant_id}/campaigns/{campaign_id}/approve')
 def approve_campaign(tenant_id: str, campaign_id: str, user=Depends(tenant_writer)):
     with connect() as db:
-        db.execute('BEGIN IMMEDIATE')
+        begin_budget_transaction(db, tenant_id)
         c = qrow(db,'SELECT * FROM campaigns WHERE tenant_id=? AND id=?',(tenant_id,campaign_id))
         if not c: raise HTTPException(404,'Campaign not found')
         if c['status']!='pending': raise HTTPException(409,'Only pending campaigns can be approved')
@@ -6311,7 +6322,7 @@ def archive_campaign(tenant_id: str, campaign_id: str, user=Depends(tenant_edito
 def update_settings(tenant_id: str, body: LimitsBody, user=Depends(tenant_writer)):
     cap = fils(body.budget_limit_aed)
     with connect() as db:
-        db.execute('BEGIN IMMEDIATE')
+        begin_budget_transaction(db, tenant_id)
         used = qrow(
             db,
             'SELECT COALESCE(SUM(budget_fils),0) AS total FROM campaigns WHERE tenant_id=? AND status=?',
