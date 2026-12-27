@@ -48,6 +48,11 @@ class SocialTests(unittest.TestCase):
             self.assertEqual(social.verify_instagram_test(self.tenant, self.user)['status'], 'verified')
             graph.assert_called_once_with(self.tenant, 'GET', 'me', 'test-token', {'fields': 'user_id,username'})
             self.assertEqual(social.channel_token(self.tenant, 'instagram', '456'), 'test-token')
+            graph.reset_mock()
+            graph.return_value = {'data': []}
+            self.assertEqual(social.check_instagram_test(self.tenant, 'messages', self.user)['status'], 'verified')
+            graph.assert_called_once_with(self.tenant, 'GET', '456/conversations', 'test-token',
+                                          {'fields': 'id', 'limit': 1, 'platform': 'instagram'})
             graph.return_value = {'user_id': '999', 'username': 'other'}
             with self.assertRaises(HTTPException):
                 social.verify_instagram_test(self.tenant, self.user)

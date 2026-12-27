@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from . import main as core
@@ -152,6 +153,40 @@ def verify_instagram_test(tenant_id: str, user=Depends(core.tenant_writer)):
         core.bind_provider_resource_or_409(db, tenant_id, 'meta', 'instagram_account', selected)
         core.audit(db, user['user_id'], tenant_id, 'meta.instagram.test_verified', {'account_id': selected})
     return {'status': 'verified', 'account_id': selected, 'username': config['username']}
+
+
+@router.get('/instagram-integration-test.jpg', include_in_schema=False)
+def instagram_test_image():
+    return FileResponse(core.ROOT / 'static' / 'instagram-test.jpg', media_type='image/jpeg')
+
+
+@router.post(BASE + '/instagram/check/{operation}')
+def check_instagram_test(tenant_id: str, operation: Literal['messages', 'comments'], user=Depends(core.tenant_writer)):
+    config = instagram_test_config(tenant_id)
+    if not config or asset(tenant_id, 'instagram') != config['account_id']:
+        raise HTTPException(409, 'Verify the Instagram test profile first')
+    selected = config['account_id']
+    params = {'fields': 'id', 'limit': 1}
+    if operation == 'messages':
+        path = f'{selected}/conversations'
+        params['platform'] = 'instagram'
+    else:
+        with core.connect() as db:
+            publication = core.qrow(db, """SELECT remote_id FROM meta_social_actions WHERE tenant_id=?
+                AND channel='instagram' AND asset_id=? AND kind='post' AND status='sent'
+                ORDER BY updated_at DESC LIMIT 1""", (tenant_id, selected))
+        if not publication or not valid_id(publication['remote_id']):
+            raise HTTPException(409, 'Publish the approved Instagram test post first')
+        path = f"{publication['remote_id']}/comments"
+    try:
+        result = instagram_test_graph(tenant_id, 'GET', path, config['access_token'], params)
+    except core.MetaAPIError as exc:
+        raise HTTPException(core.META_ERROR_STATUS.get(exc.kind, 502), core.META_ERROR_MESSAGES[exc.kind]) from exc
+    if not isinstance(result.get('data'), list):
+        raise HTTPException(502, 'Instagram did not return a valid list')
+    with core.connect() as db:
+        core.audit(db, user['user_id'], tenant_id, 'meta.instagram.test_read', {'operation': operation})
+    return {'status': 'verified', 'operation': operation}
 
 
 def asset(tenant_id, channel):
