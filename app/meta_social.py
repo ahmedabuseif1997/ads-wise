@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from . import main as core
@@ -317,6 +317,70 @@ def ingest_webhook(body):
                             continue
                         ingest_message('whatsapp', phone, str(msg.get('from', '')), msg.get('id'),
                                        msg['text'].get('body'), timestamp)
+
+
+def instagram_webhook_settings():
+    try:
+        connection = json.loads(os.getenv('META_INSTAGRAM_TEST_CONNECTION', '{}'))
+        webhook = json.loads(os.getenv('META_INSTAGRAM_TEST_WEBHOOK', '{}'))
+    except ValueError:
+        raise HTTPException(503, 'Instagram test webhook is unavailable')
+    tenant_id = connection.get('tenant_id', '') if isinstance(connection, dict) else ''
+    config = instagram_test_config(tenant_id)
+    if (not config or not isinstance(webhook, dict) or not isinstance(webhook.get('app_secret'), str)
+            or not webhook['app_secret'] or not isinstance(webhook.get('verify_token'), str)
+            or not webhook['verify_token']):
+        raise HTTPException(503, 'Instagram test webhook is unavailable')
+    return config, webhook
+
+
+@router.get('/api/integrations/instagram/test-webhook')
+def verify_instagram_webhook(request: Request):
+    _, webhook = instagram_webhook_settings()
+    if (request.query_params.get('hub.mode') != 'subscribe' or not hmac.compare_digest(
+            request.query_params.get('hub.verify_token', ''), webhook['verify_token'])):
+        raise HTTPException(403, 'Instagram webhook verification failed')
+    return PlainTextResponse(request.query_params.get('hub.challenge', ''))
+
+
+@router.post('/api/integrations/instagram/test-webhook')
+async def receive_instagram_webhook(request: Request):
+    config, webhook = instagram_webhook_settings()
+    raw = await request.body()
+    if len(raw) > 1_000_000:
+        raise HTTPException(413, 'Instagram webhook payload is too large')
+    expected = 'sha256=' + hmac.new(webhook['app_secret'].encode(), raw, core.hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(request.headers.get('x-hub-signature-256', ''), expected):
+        raise HTTPException(401, 'Invalid Instagram webhook signature')
+    try:
+        body = json.loads(raw)
+    except ValueError as exc:
+        raise HTTPException(400, 'Invalid Instagram webhook payload') from exc
+    selected, tenant_id = config['account_id'], config['tenant_id']
+    if (not isinstance(body, dict) or body.get('object') != 'instagram'
+            or not isinstance(body.get('entry'), list) or tenant_for_asset('instagram', selected) != tenant_id):
+        return {'ok': True, 'accepted': 0}
+    entries = [entry for entry in body['entry'] if isinstance(entry, dict) and str(entry.get('id')) == selected]
+    ingest_webhook({'object': 'instagram', 'entry': entries})
+    accepted = 0
+    with core.connect() as db:
+        settings = core.qrow(db, 'SELECT ingestion_enabled FROM meta_comment_settings WHERE tenant_id=?', (tenant_id,))
+    if settings and not settings['ingestion_enabled']:
+        return {'ok': True, 'accepted': 0}
+    for entry in entries:
+        for change in entry.get('changes', []) if isinstance(entry.get('changes'), list) else []:
+            if not isinstance(change, dict) or change.get('field') not in ('comments', 'live_comments'):
+                continue
+            comment = core.meta_comment_payload('instagram', selected, change)
+            if (not comment or comment['author_id'] == selected or comment['verb'] in ('remove', 'hide')
+                    or not re.fullmatch(r'[0-9_]{1,100}', comment['comment_id'])):
+                continue
+            event_id, created = core.meta_store_webhook_event(tenant_id, 'instagram', selected,
+                                                              change['field'], change)
+            if created:
+                core.meta_process_comment_event(event_id, tenant_id, comment)
+                accepted += 1
+    return {'ok': True, 'accepted': accepted}
 
 
 class WhatsAppBinding(BaseModel):
