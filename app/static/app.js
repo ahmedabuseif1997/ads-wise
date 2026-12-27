@@ -584,7 +584,7 @@ function renderMetaSocialPanel() {
     button.addEventListener('click', () => testMcp(false));
     readButton.addEventListener('click', () => testMcp(true));
     const igTest = document.createElement('div');
-    igTest.innerHTML = '<h4>Instagram test connection</h4><button type="button" class="secondary">Verify Instagram profile</button><p role="status" class="sub"></p>';
+    igTest.innerHTML = '<h4>Instagram test connection</h4><button type="button" class="secondary">Verify Instagram profile</button> <button type="button" class="secondary" data-ig-check="messages">Test Instagram messages read</button> <button type="button" class="secondary" data-ig-check="comments">Test Instagram comments read</button><p role="status" class="sub"></p>';
     panel.append(igTest);
     const igButton = igTest.querySelector('button');
     const igStatus = igTest.querySelector('[role="status"]');
@@ -598,6 +598,17 @@ function renderMetaSocialPanel() {
       } catch (error) {
         if (active()) igStatus.textContent = error.message;
       } finally { igButton.disabled = false; }
+    });
+    for (const button of igTest.querySelectorAll('[data-ig-check]')) button.addEventListener('click', async () => {
+      if (!active() || button.disabled) return;
+      button.disabled = true;
+      igStatus.textContent = `Checking Instagram ${button.dataset.igCheck}…`;
+      try {
+        const result = await req(base + '/instagram/check/' + button.dataset.igCheck, 'POST');
+        if (active()) igStatus.textContent = `Instagram ${result.operation} read verified.`;
+      } catch (error) {
+        if (active()) igStatus.textContent = error.message;
+      } finally { button.disabled = false; }
     });
   }
   const path = value => encodeURIComponent(value);
