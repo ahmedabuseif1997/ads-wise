@@ -1,5 +1,6 @@
 """Opt-in organic social integrations; all Graph calls use the shared Meta guard."""
 from datetime import datetime, timedelta, timezone
+from functools import partial
 import hmac
 import json
 import os
@@ -75,6 +76,84 @@ def valid_id(value):
     return isinstance(value, str) and bool(re.fullmatch(ID_PATTERN, value))
 
 
+def instagram_test_config(tenant_id):
+    try:
+        config = json.loads(os.getenv('META_INSTAGRAM_TEST_CONNECTION', '{}'))
+    except ValueError:
+        return None
+    if (not isinstance(config, dict) or not enabled(tenant_id) or config.get('tenant_id') != tenant_id
+            or not valid_id(config.get('account_id')) or not config.get('username')
+            or not isinstance(config.get('access_token'), str) or not config['access_token']):
+        return None
+    return config
+
+
+def instagram_test_graph(tenant_id, method, path, token, params=None):
+    """Use the Instagram Login credential and the shared Meta rate guard, without retries."""
+    config = instagram_test_config(tenant_id)
+    if not config or not hmac.compare_digest(token, config['access_token']):
+        raise HTTPException(403, 'Instagram test connection is unavailable')
+    require_enabled(tenant_id)
+    core.meta_guard(tenant_id)
+    started = time.monotonic()
+    with core._META_CONCURRENCY:
+        scope, connection_ref = core.meta_rate_acquire(tenant_id)
+        try:
+            response = httpx.request(method, f'https://graph.instagram.com/{core.META_GRAPH_VERSION}/{path}',
+                headers={'Authorization': f'Bearer {token}'},
+                params=params if method == 'GET' else None, data=params if method == 'POST' else None,
+                timeout=25, follow_redirects=False)
+        except httpx.HTTPError as exc:
+            core.meta_request_log(tenant_id, connection_ref, method, f'instagram/{path}', params or {}, 1,
+                'failure', 0, 'network', 0, int((time.monotonic() - started) * 1000), {})
+            core.meta_circuit_record(scope, tenant_id, True)
+            raise core.MetaAPIError('network') from exc
+    try:
+        data = response.json()
+    except ValueError:
+        data = {}
+    error = data.get('error', {}) if isinstance(data, dict) else {}
+    error = error if isinstance(error, dict) else {}
+    code = error.get('code', 0)
+    code = code if type(code) is int else 0
+    success = response.is_success and isinstance(data, dict) and bool(data) and not error
+    kind = '' if success else core.meta_error_kind(code, 0)
+    if response.status_code == 429:
+        kind = 'rate_limited'
+    elif response.status_code >= 500:
+        kind = 'temporary'
+    core.meta_track_usage(response.headers, tenant_id, (code or 4) if kind == 'rate_limited' else 0)
+    core.meta_request_log(tenant_id, connection_ref, method, f'instagram/{path}', params or {}, 1,
+        'success' if success else 'failure', response.status_code, kind, code,
+        int((time.monotonic() - started) * 1000), core.meta_usage_snapshot(response.headers))
+    core.meta_circuit_record(scope, tenant_id, not success, kind == 'rate_limited')
+    if not success:
+        raise core.MetaAPIError(kind, code=code, status_code=response.status_code)
+    return data
+
+
+@router.post(BASE + '/instagram/test')
+def verify_instagram_test(tenant_id: str, user=Depends(core.tenant_writer)):
+    require_enabled(tenant_id)
+    config = instagram_test_config(tenant_id)
+    if not config:
+        raise HTTPException(404, 'Instagram test connection is unavailable')
+    selected = config['account_id']
+    if core.meta_bound_elsewhere(tenant_id, 'instagram_account', [selected]):
+        raise HTTPException(409, 'Instagram account belongs to another workspace')
+    try:
+        profile = instagram_test_graph(tenant_id, 'GET', 'me', config['access_token'], {'fields': 'user_id,username'})
+    except core.MetaAPIError as exc:
+        raise HTTPException(core.META_ERROR_STATUS.get(exc.kind, 502), core.META_ERROR_MESSAGES[exc.kind]) from exc
+    if (str(profile.get('user_id') or profile.get('id') or '') != selected
+            or profile.get('username', '').casefold() != config['username'].casefold()):
+        raise HTTPException(403, 'Instagram credential does not match the designated test profile')
+    with core.connect() as db:
+        core.bind_provider_resource_or_409(db, tenant_id, 'meta', 'instagram_account', selected)
+        core.audit(db, user['user_id'], tenant_id, 'meta.instagram.test_verified', {'account_id': selected})
+    return {'status': 'verified', 'account_id': selected, 'username': config['username']}
+
+
 def asset(tenant_id, channel):
     state = core.meta_state(tenant_id)
     resource_type, selected = {
@@ -82,6 +161,10 @@ def asset(tenant_id, channel):
         'instagram': ('instagram_account', state.get('instagram_id', '')),
         'whatsapp': ('whatsapp_phone', ''),
     }[channel]
+    if channel == 'instagram':
+        config = instagram_test_config(tenant_id)
+        if config:
+            selected = config['account_id']
     if channel == 'whatsapp':
         with core.connect() as db:
             row = core.qrow(db, """SELECT resource_id FROM provider_resource_bindings
@@ -97,6 +180,8 @@ def channel_token(tenant_id, channel, selected):
     if asset(tenant_id, channel) != selected:
         raise HTTPException(409, 'Selected channel changed')
     core.meta_guard(tenant_id)
+    if channel == 'instagram' and (config := instagram_test_config(tenant_id)):
+        return config['access_token']
     token = core.meta_access_token(core.meta_connection(tenant_id))
     if channel == 'whatsapp':
         return token
@@ -397,31 +482,32 @@ def enqueue(tenant_id, request_id, channel, kind, target, selected, data, due_at
 def post_action(tenant_id, item):
     channel, selected = item['channel'], item['asset_id']
     token = channel_token(tenant_id, channel, selected)
+    graph = partial(instagram_test_graph, tenant_id) if channel == 'instagram' and instagram_test_config(tenant_id) else core.meta_graph
     data = json.loads(item['payload'])
     if item['kind'] == 'comment':
         edge = 'comments' if channel == 'facebook' else 'replies'
-        return core.meta_graph('POST', f"{item['target_id']}/{edge}", token, {'message': data['text']}).get('id')
+        return graph('POST', f"{item['target_id']}/{edge}", token, {'message': data['text']}).get('id')
     if item['kind'] == 'message':
         if channel == 'whatsapp':
             message = {'messaging_product': 'whatsapp', 'to': item['target_id'], 'type': 'text',
                        'text': json.dumps({'body': data['text']})}
-            result = core.meta_graph('POST', f'{selected}/messages', token, message)
+            result = graph('POST', f'{selected}/messages', token, message)
             return (result.get('messages') or [{}])[0].get('id')
         message = {'recipient': json.dumps({'id': item['target_id']}),
                    'message': json.dumps({'text': data['text']})}
         if channel == 'facebook':
             message['messaging_type'] = 'RESPONSE'
-        return core.meta_graph('POST', f'{selected}/messages', token, message).get('message_id')
+        return graph('POST', f'{selected}/messages', token, message).get('message_id')
     if channel == 'facebook':
         if data['image_url']:
-            return core.meta_graph('POST', f'{selected}/photos', token,
+            return graph('POST', f'{selected}/photos', token,
                                    {'url': data['image_url'], 'caption': data['text']}).get('id')
-        return core.meta_graph('POST', f'{selected}/feed', token, {'message': data['text']}).get('id')
-    container = core.meta_graph('POST', f'{selected}/media', token,
+        return graph('POST', f'{selected}/feed', token, {'message': data['text']}).get('id')
+    container = graph('POST', f'{selected}/media', token,
                                 {'image_url': data['image_url'], 'caption': data['text']}).get('id')
     if not container:
         return ''
-    return core.meta_graph('POST', f'{selected}/media_publish', token, {'creation_id': container}).get('id')
+    return graph('POST', f'{selected}/media_publish', token, {'creation_id': container}).get('id')
 
 
 def execute(tenant_id, request_id):

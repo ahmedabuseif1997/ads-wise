@@ -1,5 +1,6 @@
 """Offline regression checks for opt-in social operations."""
 from datetime import datetime, timedelta, timezone
+import json
 import tempfile
 from pathlib import Path
 import unittest
@@ -37,6 +38,19 @@ class SocialTests(unittest.TestCase):
             self.assertFalse(social.enabled(self.tenant))
             with self.assertRaises(HTTPException):
                 social.require_enabled(self.tenant)
+
+    def test_instagram_test_connection_verifies_only_designated_workspace(self):
+        config = {'tenant_id': self.tenant, 'account_id': '456', 'username': 'test_instagram', 'access_token': 'test-token'}
+        with patch.dict('os.environ', {'META_INSTAGRAM_TEST_CONNECTION': json.dumps(config)}), \
+             patch.object(core, 'meta_bound_elsewhere', return_value=set()), \
+             patch.object(social, 'instagram_test_graph', return_value={'user_id': '456', 'username': 'test_instagram'}) as graph:
+            self.assertIsNone(social.instagram_test_config('another-workspace'))
+            self.assertEqual(social.verify_instagram_test(self.tenant, self.user)['status'], 'verified')
+            graph.assert_called_once_with(self.tenant, 'GET', 'me', 'test-token', {'fields': 'user_id,username'})
+            self.assertEqual(social.channel_token(self.tenant, 'instagram', '456'), 'test-token')
+            graph.return_value = {'user_id': '999', 'username': 'other'}
+            with self.assertRaises(HTTPException):
+                social.verify_instagram_test(self.tenant, self.user)
 
     def test_social_login_config_is_workspace_scoped(self):
         with patch.dict('os.environ', {'META_SOCIAL_LOGIN_CONFIG_ID': 'social-test-config'}), \
