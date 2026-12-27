@@ -1,5 +1,8 @@
 """Offline regression checks for opt-in social operations."""
 from datetime import datetime, timedelta, timezone
+import asyncio
+import hashlib
+import hmac
 import json
 import tempfile
 from pathlib import Path
@@ -7,7 +10,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 import httpx
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from app import main as core, meta_social as social
 
@@ -56,6 +59,36 @@ class SocialTests(unittest.TestCase):
             graph.return_value = {'user_id': '999', 'username': 'other'}
             with self.assertRaises(HTTPException):
                 social.verify_instagram_test(self.tenant, self.user)
+
+    def test_instagram_webhook_checks_signature_and_ignores_unbound_entries(self):
+        config = {'tenant_id': self.tenant, 'account_id': '456', 'username': 'test_instagram', 'access_token': 'token'}
+        webhook = {'app_secret': 'secret', 'verify_token': 'verify'}
+        timestamp = int(datetime.now(timezone.utc).timestamp() * 1000)
+        raw = json.dumps({'object': 'instagram', 'entry': [
+            {'id': '999', 'messaging': [{'sender': {'id': '888'}, 'recipient': {'id': '999'},
+                'timestamp': timestamp, 'message': {'mid': 'wrong', 'text': 'wrong'}}]},
+            {'id': '456', 'messaging': [{'sender': {'id': '789'}, 'recipient': {'id': '456'},
+                'timestamp': timestamp, 'message': {'mid': 'right', 'text': 'hello'}}],
+             'changes': [{'field': 'comments', 'value': {'id': '987', 'from': {'id': '789'}, 'text': 'test comment'}}]}]}).encode()
+        signature = 'sha256=' + hmac.new(b'secret', raw, hashlib.sha256).hexdigest()
+        def request(sig):
+            async def receive():
+                return {'type': 'http.request', 'body': raw, 'more_body': False}
+            return Request({'type': 'http', 'headers': [(b'x-hub-signature-256', sig.encode())]}, receive)
+        with patch.dict('os.environ', {'META_INSTAGRAM_TEST_CONNECTION': json.dumps(config),
+                                      'META_INSTAGRAM_TEST_WEBHOOK': json.dumps(webhook)}):
+            with core.connect() as db:
+                core.bind_provider_resource_or_409(db, self.tenant, 'meta', 'instagram_account', '456')
+            with self.assertRaises(HTTPException) as error:
+                asyncio.run(social.receive_instagram_webhook(request('invalid')))
+            self.assertEqual(error.exception.status_code, 401)
+            self.assertEqual(asyncio.run(social.receive_instagram_webhook(request(signature)))['accepted'], 1)
+            self.assertEqual(asyncio.run(social.receive_instagram_webhook(request(signature)))['accepted'], 0)
+            with core.connect() as db:
+                messages = core.qrows(db, 'SELECT remote_id FROM meta_social_messages')
+                comments = core.qrows(db, 'SELECT comment_id FROM meta_comment_actions')
+            self.assertEqual([row['remote_id'] for row in messages], ['right'])
+            self.assertEqual([row['comment_id'] for row in comments], ['987'])
 
     def test_social_login_config_is_workspace_scoped(self):
         with patch.dict('os.environ', {'META_SOCIAL_LOGIN_CONFIG_ID': 'social-test-config'}), \
