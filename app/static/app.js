@@ -583,6 +583,22 @@ function renderMetaSocialPanel() {
     }
     button.addEventListener('click', () => testMcp(false));
     readButton.addEventListener('click', () => testMcp(true));
+    const igTest = document.createElement('div');
+    igTest.innerHTML = '<h4>Instagram test connection</h4><button type="button" class="secondary">Verify Instagram profile</button><p role="status" class="sub"></p>';
+    panel.append(igTest);
+    const igButton = igTest.querySelector('button');
+    const igStatus = igTest.querySelector('[role="status"]');
+    igButton.addEventListener('click', async () => {
+      if (!active() || igButton.disabled) return;
+      igButton.disabled = true;
+      igStatus.textContent = 'Verifying Instagram account…';
+      try {
+        const result = await req(base + '/instagram/test', 'POST');
+        if (active()) { igStatus.textContent = `Verified @${result.username}.`; await load(); }
+      } catch (error) {
+        if (active()) igStatus.textContent = error.message;
+      } finally { igButton.disabled = false; }
+    });
   }
   const path = value => encodeURIComponent(value);
   const uuid = () => crypto.randomUUID();
