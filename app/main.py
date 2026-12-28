@@ -1189,7 +1189,7 @@ def meta_retry_after(headers, attempt: int) -> float:
 
 
 def meta_graph(method: str, path: str, access_token: str = '', params: dict | None = None,
-               timeout: int = 25, allow_during_cooldown: bool = False) -> dict:
+               timeout: int = 25, allow_during_cooldown: bool = False, *, retry_reads: bool = True) -> dict:
     """Single controlled Graph API path with bounded retries for idempotent reads only."""
     tenant_id = _META_TENANT_SCOPE.get()
     remaining = _META_REFRESH_REMAINING.get()
@@ -1204,7 +1204,7 @@ def meta_graph(method: str, path: str, access_token: str = '', params: dict | No
         request_params['access_token'] = access_token
         request_params['appsecret_proof'] = meta_appsecret_proof(access_token)
     url = f'https://graph.facebook.com/{META_GRAPH_VERSION}/{path.lstrip("/")}'
-    max_attempts = 1 + (META_MAX_READ_RETRIES if method == 'GET' and remaining is None else 0)
+    max_attempts = 1 + (META_MAX_READ_RETRIES if retry_reads and method == 'GET' and remaining is None else 0)
     for attempt in range(1, max_attempts + 1):
         started = time.monotonic()
         with _META_CONCURRENCY:

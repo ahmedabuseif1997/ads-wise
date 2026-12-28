@@ -189,6 +189,39 @@ def check_instagram_test(tenant_id: str, operation: Literal['messages', 'comment
     return {'status': 'verified', 'operation': operation}
 
 
+@router.post(BASE + '/instagram/facebook-check/{operation}')
+def check_instagram_facebook_test(tenant_id: str, operation: Literal['profile', 'partnerships'],
+                                  user=Depends(core.tenant_writer)):
+    """Verify only the designated Instagram profile and existing partnership permissions."""
+    require_enabled(tenant_id)
+    config = instagram_test_config(tenant_id)
+    if not config or asset(tenant_id, 'instagram') != config['account_id']:
+        raise HTTPException(409, 'Verify the Instagram test profile first')
+    granted = set(json.loads(core.meta_state(tenant_id).get('granted_scopes', '[]')))
+    required = {'instagram_basic', 'pages_read_engagement'}
+    if operation == 'partnerships':
+        required |= {'instagram_branded_content_ads_brand', 'business_management'}
+    if not required.issubset(granted):
+        raise HTTPException(409, 'Reconnect the test workspace with the required Instagram permissions')
+    selected = config['account_id']
+    core.meta_guard(tenant_id)
+    token = core.meta_access_token(core.meta_ready_connection(tenant_id))
+    path, params = (selected, {'fields': 'id,username'}) if operation == 'profile' else (
+        f'{selected}/branded_content_ad_permissions', {'fields': 'permission_status', 'limit': 1})
+    try:
+        result = core.meta_graph('GET', path, token, params, retry_reads=False)
+    except core.MetaAPIError as exc:
+        raise HTTPException(core.META_ERROR_STATUS.get(exc.kind, 502), core.META_ERROR_MESSAGES[exc.kind]) from exc
+    if operation == 'profile':
+        if str(result.get('id', '')) != selected or result.get('username', '').casefold() != config['username'].casefold():
+            raise HTTPException(403, 'Facebook Login returned a different Instagram profile')
+    elif not isinstance(result.get('data'), list):
+        raise HTTPException(502, 'Meta did not return a valid partnership permissions list')
+    with core.connect() as db:
+        core.audit(db, user['user_id'], tenant_id, 'meta.instagram.facebook_test_read', {'operation': operation})
+    return {'status': 'verified', 'operation': operation}
+
+
 def asset(tenant_id, channel):
     state = core.meta_state(tenant_id)
     resource_type, selected = {
