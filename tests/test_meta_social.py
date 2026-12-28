@@ -90,6 +90,27 @@ class SocialTests(unittest.TestCase):
             self.assertEqual([row['remote_id'] for row in messages], ['right'])
             self.assertEqual([row['comment_id'] for row in comments], ['987'])
 
+    def test_facebook_login_instagram_reads_use_only_designated_account(self):
+        config = {'tenant_id': self.tenant, 'account_id': '456', 'username': 'test_instagram', 'access_token': 'ig-token'}
+        scopes = ['instagram_basic', 'pages_read_engagement']
+        with patch.dict('os.environ', {'META_INSTAGRAM_TEST_CONNECTION': json.dumps(config)}), \
+             patch.object(core, 'meta_state', return_value={'granted_scopes': json.dumps(scopes)}), \
+             patch.object(core, 'meta_ready_connection', return_value={}), \
+             patch.object(core, 'meta_access_token', return_value='fb-token'), \
+             patch.object(core, 'meta_graph', return_value={'id': '456', 'username': 'test_instagram'}) as graph:
+            self.assertEqual(social.check_instagram_facebook_test(self.tenant, 'profile', self.user)['status'], 'verified')
+            graph.assert_called_once_with('GET', '456', 'fb-token', {'fields': 'id,username'}, retry_reads=False)
+            graph.reset_mock()
+            with self.assertRaises(HTTPException):
+                social.check_instagram_facebook_test(self.tenant, 'partnerships', self.user)
+            graph.assert_not_called()
+            scopes += ['instagram_branded_content_ads_brand', 'business_management']
+            with patch.object(core, 'meta_state', return_value={'granted_scopes': json.dumps(scopes)}):
+                graph.return_value = {'data': []}
+                self.assertEqual(social.check_instagram_facebook_test(self.tenant, 'partnerships', self.user)['status'], 'verified')
+                graph.assert_called_once_with('GET', '456/branded_content_ad_permissions', 'fb-token',
+                                             {'fields': 'permission_status', 'limit': 1}, retry_reads=False)
+
     def test_social_login_config_is_workspace_scoped(self):
         with patch.dict('os.environ', {'META_SOCIAL_LOGIN_CONFIG_ID': 'social-test-config'}), \
              patch.object(core, 'META_LOGIN_CONFIG_ID', 'default-config'), \
