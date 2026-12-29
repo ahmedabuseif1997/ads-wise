@@ -161,7 +161,7 @@ def instagram_test_image():
 
 
 @router.post(BASE + '/instagram/check/{operation}')
-def check_instagram_test(tenant_id: str, operation: Literal['messages', 'comments'], user=Depends(core.tenant_writer)):
+def check_instagram_test(tenant_id: str, operation: Literal['messages', 'comments', 'insights'], user=Depends(core.tenant_writer)):
     config = instagram_test_config(tenant_id)
     if not config or asset(tenant_id, 'instagram') != config['account_id']:
         raise HTTPException(409, 'Verify the Instagram test profile first')
@@ -177,7 +177,9 @@ def check_instagram_test(tenant_id: str, operation: Literal['messages', 'comment
                 ORDER BY updated_at DESC LIMIT 1""", (tenant_id, selected))
         if not publication or not valid_id(publication['remote_id']):
             raise HTTPException(409, 'Publish the approved Instagram test post first')
-        path = f"{publication['remote_id']}/comments"
+        path = f"{publication['remote_id']}/{operation}"
+        if operation == 'insights':
+            params = {'metric': 'reach'}
     try:
         result = instagram_test_graph(tenant_id, 'GET', path, config['access_token'], params)
     except core.MetaAPIError as exc:
@@ -186,7 +188,13 @@ def check_instagram_test(tenant_id: str, operation: Literal['messages', 'comment
         raise HTTPException(502, 'Instagram did not return a valid list')
     with core.connect() as db:
         core.audit(db, user['user_id'], tenant_id, 'meta.instagram.test_read', {'operation': operation})
-    return {'status': 'verified', 'operation': operation}
+    result_data = {'status': 'verified', 'operation': operation}
+    if operation == 'insights':
+        metric = next((row for row in result['data'] if isinstance(row, dict) and row.get('name') == 'reach'), {})
+        values = metric.get('values', [])
+        value = values[0].get('value') if isinstance(values, list) and values and isinstance(values[0], dict) else None
+        result_data['reach'] = value if type(value) is int and value >= 0 else None
+    return result_data
 
 
 @router.post(BASE + '/instagram/facebook-check/{operation}')

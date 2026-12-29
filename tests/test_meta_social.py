@@ -56,6 +56,19 @@ class SocialTests(unittest.TestCase):
             self.assertEqual(social.check_instagram_test(self.tenant, 'messages', self.user)['status'], 'verified')
             graph.assert_called_once_with(self.tenant, 'GET', '456/conversations', 'test-token',
                                           {'fields': 'id', 'limit': 1, 'platform': 'instagram'})
+            graph.reset_mock()
+            with self.assertRaises(HTTPException):
+                social.check_instagram_test(self.tenant, 'insights', self.user)
+            graph.assert_not_called()
+            post = social.Post(request_id='33333333-3333-4333-8333-333333333333', channel='instagram',
+                               text='Test', image_url='https://example.org/test.jpg', due_at=datetime.now(timezone.utc))
+            social.schedule_post(self.tenant, post, self.user)
+            with core.connect() as db:
+                db.execute("UPDATE meta_social_actions SET status='sent',remote_id='987' WHERE tenant_id=? AND id=?",
+                           (self.tenant, post.request_id))
+            graph.return_value = {'data': [{'name': 'reach', 'values': [{'value': 12}]}]}
+            self.assertEqual(social.check_instagram_test(self.tenant, 'insights', self.user)['reach'], 12)
+            graph.assert_called_once_with(self.tenant, 'GET', '987/insights', 'test-token', {'metric': 'reach'})
             graph.return_value = {'user_id': '999', 'username': 'other'}
             with self.assertRaises(HTTPException):
                 social.verify_instagram_test(self.tenant, self.user)
